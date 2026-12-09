@@ -11,7 +11,7 @@
     "seed": "node src/seed.ts",
     "sync:tcgcsv": "node --env-file-if-exists=.env src/scripts/sync-tcgcsv.ts",
     "import:catalog": "node --env-file-if-exists=.env src/scripts/import-catalog.ts",
-    "remove:japanese": "node --env-file-if-exists=.env src/scripts/remove-japanese.ts",
+    "remove:foreign": "node --env-file-if-exists=.env src/scripts/remove-foreign.ts",
     "hash:catalog":"node --env-file-if-exists=.env src/scripts/hash-catalog.ts",
     "embed:catalog": "node --env-file-if-exists=.env src/scripts/embed-catalog.ts",
     "bench:id": "node --env-file-if-exists=.env src/scripts/bench-id.ts",

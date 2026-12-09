@@ -56,10 +56,10 @@ export const CATALOG_GAMES: Record<string, CatalogGame> = {
  * suffix) so card names themselves never trip it.
  */
 export const JAPANESE_PRINTING = /[([][^)\]]*\b(japanese|japan|jp|jpn)\b[^)\]]*[)\]]|\s-\s*JP\b/i;
-/** Other foreign-language printings: "Abomination (French)", "Pikachu (German)". */
-const OTHER_LANGUAGE_PRINTING = /[([][^)\]]*\b(french|german|italian|spanish|portuguese|russian|korean|chinese)\b[^)\]]*[)\]]/i;
+/** Other foreign-language printings: "Abomination (French)", "Pikachu (Polish)". */
+const OTHER_LANGUAGE_PRINTING = /[([][^)\]]*\b(french|german|italian|spanish|portuguese|russian|korean|chinese|polish|dutch|swedish|danish|norwegian|finnish|czech|hungarian|greek|turkish|thai|indonesian)\b[^)\]]*[)\]]/i;
 /** TCGplayer groups that hold only foreign-language cards (Magic). */
-const FOREIGN_GROUP = /\(foreign (black|white) border\)|^renaissance$|^rinascimento$/i;
+export const FOREIGN_GROUP =/\(foreign (black|white) border\)|^renaissance$|^rinascimento$/i;
 
 export function isForeignPrinting(productName: string): boolean {
   return JAPANESE_PRINTING.test(productName) || OTHER_LANGUAGE_PRINTING.test(productName);
@@ -383,12 +383,14 @@ export async function importGame(slug: string, opts: ImportOptions = {}): Promis
   return progress;
 }
 
-export type JapaneseRemoval = {
+export type ForeignRemoval = {
   /** the old Japanese Pokémon game (slug pokemon-jp), if it is still there */
   game: { sets: number; cards: number } | null;
-  /** Japanese printings inside the English categories, by game slug */
+  /** foreign-language printings inside the English categories, by "game | set" */
   printings: Record<string, number>;
   cards: number;
+  /** sets left with no cards afterwards (Foreign Black/White Border…): deleted too */
+  emptiedSets: string[];
   /** scans matched to one of them: they go back to "needs review" */
   scansUnmatched: number;
   /** member rows (collection, wishlist, inventory…) that would block the delete */
@@ -397,28 +399,39 @@ export type JapaneseRemoval = {
 };
 
 /**
- * Delete every Japanese card: the Japanese Pokémon game imported in Oct 2026
- * (TCGplayer category 85) and the Japanese printings TCGplayer lists inside the
- * English categories (JAPANESE_PRINTING). Variants, prices and both photo-ID
- * indexes go with them (ON DELETE CASCADE); a scan matched to one falls back to
- * "needs review" (scan_items.matched_* are ON DELETE SET NULL). Nothing is
- * deleted while a member's collection, wishlist or inventory row points at one
- * of the cards. A running server keeps its in-memory embedding index until it
- * restarts, so restart it after a real run.
+ * Delete every non-English card: the Japanese Pokémon game imported in Oct
+ * 2026 (TCGplayer category 85), the foreign-language printings TCGplayer lists
+ * inside the English categories (isForeignPrinting: "(JP Alternate Art)",
+ * "(French) - …", "(Italian)") and the cards of foreign-only groups
+ * (FOREIGN_GROUP: Foreign Black/White Border). Sets left empty go too. Variants,
+ * prices and both photo-ID indexes go with the cards (ON DELETE CASCADE); a scan
+ * matched to one falls back to "needs review" (scan_items.matched_* are ON
+ * DELETE SET NULL). Nothing is deleted while a member's collection, wishlist or
+ * inventory row points at one of the cards. A running server keeps its
+ * in-memory embedding index until it restarts, so restart it after a real run.
  */
-export async function removeJapaneseCards(opts: { dryRun?: boolean } = {}): Promise<JapaneseRemoval> {
+export async function removeForeignCards(opts: { dryRun?: boolean } = {}): Promise<ForeignRemoval> {
   const game = await one<{ id: number }>("SELECT id FROM games WHERE slug='pokemon-jp'");
   const gameCards = game ? ((await query("SELECT c.id FROM cards c JOIN sets s ON s.id=c.set_id WHERE s.game_id=$1", [game.id])) as Array<{ id: number }>).map((r) => Number(r.id)) : [];
   const gameSets = game ? ((await query("SELECT tcgplayer_group_id FROM sets WHERE game_id=$1", [game.id])) as Array<{ tcgplayer_group_id: number | null }>) : [];
-  // the broad SQL net, then the exact JS marker test the importer uses
+  // the broad SQL net, then the exact JS tests the importer uses
   const named = (await query(
-    `SELECT c.id, c.name, g.slug FROM cards c JOIN sets s ON s.id=c.set_id JOIN games g ON g.id=s.game_id
-     WHERE g.slug <> 'pokemon-jp' AND c.name ~* '(japan|\\mjpn?\\M)'`
-  )) as Array<{ id: number; name: string; slug: string }>;
-  const printing = named.filter((r) => JAPANESE_PRINTING.test(r.name));
+    `SELECT c.id, c.name, c.set_id, s.name AS set_name, g.slug FROM cards c JOIN sets s ON s.id=c.set_id JOIN games g ON g.id=s.game_id
+     WHERE g.slug <> 'pokemon-jp'
+       AND (c.name ~* '(japan|\\mjpn?\\M|french|german|italian|spanish|portuguese|russian|korean|chinese|polish|dutch|swedish|danish|norwegian|finnish|czech|hungarian|greek|turkish|thai|indonesian)'
+            OR s.name ~* '(foreign|renaissance|rinascimento)')`
+  )) as Array<{ id: number; name: string; set_id: number; set_name: string; slug: string }>;
+  const printing = named.filter((r) => isForeignPrinting(r.name) || FOREIGN_GROUP.test(r.set_name.trim()));
   const printings: Record<string, number> = {};
-  for (const r of printing) printings[r.slug] = (printings[r.slug] ?? 0) + 1;
+  for (const r of printing) printings[`${r.slug} | ${r.set_name}`] = (printings[`${r.slug} | ${r.set_name}`] ?? 0) + 1;
   const ids = [...gameCards, ...printing.map((r) => Number(r.id))];
+  const touchedSets = [...new Set(printing.map((r) => Number(r.set_id)))];
+  const emptied = touchedSets.length
+    ? ((await query(
+        `SELECT s.id, s.name FROM sets s WHERE s.id = ANY($1::bigint[]) AND NOT EXISTS (SELECT 1 FROM cards c WHERE c.set_id=s.id AND NOT (c.id = ANY($2::bigint[])))`,
+        [touchedSets, ids]
+      )) as Array<{ id: number; name: string }>)
+    : [];
 
   // Every column that references cards/card_variants without cascading (member data).
   const fks = (await query(
@@ -430,7 +443,7 @@ export async function removeJapaneseCards(opts: { dryRun?: boolean } = {}): Prom
      WHERE tc.constraint_type='FOREIGN KEY' AND tc.table_schema='public' AND ccu.table_name IN ('cards','card_variants')
        AND rc.delete_rule IN ('NO ACTION','RESTRICT')`
   )) as Array<{ table_name: string; column_name: string; ref_table: string }>;
-  const blocked: JapaneseRemoval["blocked"] = [];
+  const blocked: ForeignRemoval["blocked"] = [];
   for (const f of fks) {
     const target = f.ref_table === "cards" ? "= ANY($1::bigint[])" : "IN (SELECT id FROM card_variants WHERE card_id = ANY($1::bigint[]))";
     const n = await one<{ n: number }>(`SELECT count(*)::int AS n FROM "${f.table_name}" WHERE "${f.column_name}" ${target}`, [ids]);
@@ -438,9 +451,9 @@ export async function removeJapaneseCards(opts: { dryRun?: boolean } = {}): Prom
   }
   const scans = await one<{ n: number }>("SELECT count(*)::int AS n FROM scan_items WHERE matched_card_id = ANY($1::bigint[])", [ids]).catch(() => ({ n: 0 }));
 
-  const report: JapaneseRemoval = {
+  const report: ForeignRemoval = {
     game: game ? { sets: gameSets.length, cards: gameCards.length } : null,
-    printings, cards: ids.length, scansUnmatched: scans?.n ?? 0, blocked, deleted: false,
+    printings, cards: ids.length, emptiedSets: emptied.map((s) => s.name), scansUnmatched: scans?.n ?? 0, blocked, deleted: false,
   };
   if (opts.dryRun || blocked.length || !ids.length) return report;
 
@@ -450,6 +463,7 @@ export async function removeJapaneseCards(opts: { dryRun?: boolean } = {}): Prom
     // their match is about to be nulled (ON DELETE SET NULL): back to the review queue
     if (report.scansUnmatched) await c.query("UPDATE scan_items SET status='needs_review' WHERE matched_card_id = ANY($1::bigint[]) AND status IN ('matched','approved')", [ids]);
     if (printing.length) await c.query("DELETE FROM cards WHERE id = ANY($1::bigint[])", [printing.map((r) => r.id)]);
+    if (emptied.length) await c.query("DELETE FROM sets WHERE id = ANY($1::bigint[])", [emptied.map((s) => s.id)]);
     if (game) await c.query("DELETE FROM games WHERE id=$1", [game.id]); // cascades sets → cards → variants → prices
   });
   report.deleted = true;

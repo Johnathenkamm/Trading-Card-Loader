@@ -53,11 +53,12 @@ npm run import:catalog -- pokemon|onepiece|mtg|all [--force] [--groups=id,id] [-
                       # sets already imported are skipped unless --force. Never touches member
                       # tables. The owner console runs the same thing from /admin/catalog (the
                       # only way on Railway, which has no shell to the database).
-npm run remove:japanese [-- --yes]
-                      # the catalog is English only: delete the old Japanese Pokémon game and
-                      # the Japanese printings inside the English categories. Dry run without
-                      # --yes; refuses while a member's collection/wishlist/inventory row points
-                      # at one. Restart the server afterwards (in-memory photo index).
+npm run remove:foreign [-- --yes]
+                      # the catalog is English only: delete the old Japanese Pokémon game, the
+                      # foreign-language printings inside the English categories and the
+                      # Foreign Black/White Border groups (sets left empty go too). Dry run
+                      # without --yes; refuses while a member's collection/wishlist/inventory
+                      # row points at one. Restart the server afterwards (in-memory photo index).
 npm run sync:tcgcsv   # real TCGplayer market prices per PRINTING via the free TCGCSV daily
                       # mirror (~20:00 UTC refresh) + TCGplayer product ids/URLs on cards.
                       # Run daily (cron / Railway scheduled job) — each run adds a real
