@@ -266,6 +266,17 @@ export async function renderBlankListing(msg?: string): Promise<Page> {
 
 type PricedLine = { item: ScanItem; name: string; set: string; number: string | null; finish: string; finishLabel: string; image: string | null; market: number | null; slug: string; card_id: number };
 
+/** The line under a pricing batch's title: what still needs the seller before the prices can be trusted. */
+function pricingSummary(toCheck: number, noMatch: number): string {
+  const parts: string[] = [];
+  if (toCheck)
+    parts.push(
+      `${plural(toCheck, "card")} marked ⚠ ${toCheck === 1 ? "is" : "are"} the scanner's best guess, not confirmed: check ${toCheck === 1 ? "it" : "them"} before you rely on ${toCheck === 1 ? "its" : "their"} price`
+    );
+  if (noMatch) parts.push(`${plural(noMatch, "card")} found no match; fix ${noMatch === 1 ? "it" : "them"} in review`);
+  return parts.length ? `${parts.join(". ")}. Market prices are from TCGplayer.` : "Every card matched; market prices are from TCGplayer.";
+}
+
 async function priceLines(items: ScanItem[]): Promise<PricedLine[]> {
   const out: PricedLine[] = [];
   for (const it of items) {
@@ -296,12 +307,26 @@ export async function renderPricingResults(
   const marketTotal = lines.reduce((n, l) => n + (l.market ?? 0) * l.item.quantity, 0);
   const yourTotal = lines.reduce((n, l) => n + (l.item.price_cents ?? 0) * l.item.quantity, 0);
   const matched = lines.filter((l) => l.item.matched_variant_id).length;
+  // Matched by the scanner but not sure enough to confirm on its own: the price
+  // shown is for its best guess, which can be a different printing (a plain
+  // Charmander priced as the $28 Cosmos Holo promo, Dec 2026 live test).
+  const unsure = (l: PricedLine): boolean => !!l.item.matched_variant_id && l.item.status === "needs_review";
+  const toCheck = lines.filter(unsure);
+  const toCheckTotal = toCheck.reduce((n, l) => n + (l.market ?? 0) * l.item.quantity, 0);
+  const noMatch = lines.length - matched;
+  const reviewHref = `/app/review/${batch.id}${toCheck.length ? "?tab=needs_review" : ""}`;
+  const checkMark = (l: PricedLine): string =>
+    !unsure(l)
+      ? ""
+      : o.isPublic
+        ? ` <span class="pill review" title="The scanner's best guess; not confirmed yet">Not confirmed</span>`
+        : ` <a class="pill review" href="/app/review/${batch.id}?tab=needs_review#item-${l.item.id}" title="The scanner wasn't sure: this price is for its best guess. Confirm or correct it in review.">⚠ Check match</a>`;
 
   const rows = lines
     .map(
-      (l) => `<tr class="${l.item.matched_variant_id ? "" : "unmatched"}">
+      (l) => `<tr class="${l.item.matched_variant_id ? (unsure(l) ? "unsure" : "") : "unmatched"}">
       <td class="thumb">${l.image ? `<img src="${esc(l.image)}" alt="" loading="lazy">` : ""}</td>
-      <td class="card">${l.card_id ? `<a href="/c/${esc(l.slug)}-${l.card_id}" target="_blank" rel="noopener">${esc(l.name)}</a>` : `<b>${esc(l.name)}</b>`}<div class="sub">${esc(l.set)}${l.number ? " · #" + esc(l.number) : ""}${l.finish ? " · " + finishChip({ finish: l.finish, finish_label: l.finishLabel }) : ""}${!l.item.matched_variant_id ? ` · <span class="mono">${esc(l.item.raw_input)}</span>` : ""}</div></td>
+      <td class="card">${l.card_id ? `<a href="/c/${esc(l.slug)}-${l.card_id}" target="_blank" rel="noopener">${esc(l.name)}</a>` : `<b>${esc(l.name)}</b>`}${checkMark(l)}<div class="sub">${esc(l.set)}${l.number ? " · #" + esc(l.number) : ""}${l.finish ? " · " + finishChip({ finish: l.finish, finish_label: l.finishLabel }) : ""}${!l.item.matched_variant_id ? ` · <span class="mono">${esc(l.item.raw_input)}</span>` : ""}</div></td>
       <td>${esc(l.item.grade ?? l.item.condition)}</td>
       <td class="mono">${l.item.quantity}</td>
       <td class="mono">${money(l.market)}</td>
@@ -312,7 +337,9 @@ export async function renderPricingResults(
     .join("");
 
   const table = `<div class="tablewrap"><table class="inv-table pricing-table"><thead><tr><th></th><th>Card</th><th>Condition</th><th>Qty</th><th>Market</th>${o.isPublic ? "" : "<th>Your price</th>"}<th>Line total</th></tr></thead><tbody>${rows}</tbody>
-    <tfoot><tr><td colspan="${o.isPublic ? 4 : 5}"><b>${plural(lines.length, "product")}</b> · ${plural(units, "card")} · ${matched} matched</td>${o.isPublic ? "" : `<td class="mono"><b>${money(yourTotal)}</b></td>`}<td class="mono"><b>${money(marketTotal)}</b></td></tr></tfoot></table></div>`;
+    <tfoot><tr><td colspan="${o.isPublic ? 4 : 5}"><b>${plural(lines.length, "product")}</b> · ${plural(units, "card")} · ${matched - toCheck.length} matched${
+      toCheck.length ? ` · <span class="pill review">${toCheck.length} not confirmed · ${money(toCheckTotal)} of the market total</span>` : ""
+    }${noMatch ? ` · ${noMatch} no match` : ""}</td>${o.isPublic ? "" : `<td class="mono"><b>${money(yourTotal)}</b></td>`}<td class="mono"><b>${money(marketTotal)}</b></td></tr></tfoot></table></div>`;
 
   if (o.isPublic) {
     const html = `<div class="wrap ws public-pricing">
@@ -328,7 +355,7 @@ export async function renderPricingResults(
     : `<form method="post" action="/app/pricing/${batch.id}/share"><button class="btn" type="submit">Create share link</button></form>`;
 
   const html = `<div class="wrap ws">
-    ${wsHead("pricing-tool", batch.label || `Pricing batch #${batch.id}`, matched < lines.length ? `Market prices are from TCGplayer; fix the ${plural(lines.length - matched, "card")} with no match in review.` : "Every card matched; market prices are from TCGplayer.", `<a class="btn" href="/app/review/${batch.id}">Review matches</a><form method="post" action="/app/pricing/${batch.id}/convert" onsubmit="return confirm('Add these cards to inventory? They will go through review first and get SKUs when you add them.')"><button class="btn primary" type="submit">Add to inventory →</button></form>`)}
+    ${wsHead("pricing-tool", batch.label || `Pricing batch #${batch.id}`, pricingSummary(toCheck.length, noMatch), `<a class="btn" href="${reviewHref}">${toCheck.length ? `Check ${plural(toCheck.length, "match", "matches")}` : "Review matches"}</a><form method="post" action="/app/pricing/${batch.id}/convert" onsubmit="return confirm('Add these cards to inventory? They will go through review first and get SKUs when you add them.')"><button class="btn primary" type="submit">Add to inventory →</button></form>`)}
     ${flash(o.msg)}
     <div class="pricing-actions">${share}<a class="btn" href="/app/scan?mode=price">← Price more cards</a></div>
     ${table}

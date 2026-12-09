@@ -93,7 +93,22 @@ const SUBTYPE_FINISH: Record<string, { finish: string; label: string }> = {
   etched: { finish: "etched", label: "Etched Foil" },
   "foil etched": { finish: "etched", label: "Etched Foil" },
 };
-const FINISH_RANK = ["holofoil", "reverse_holofoil", "normal", "foil", "1st_edition_holofoil", "1st_edition", "unlimited_holofoil", "unlimited", "etched"];
+/**
+ * Which printing a card defaults to when a photo or a pasted line doesn't say
+ * (the scanner and the card page price that one): the one most people hold —
+ * plain before Reverse Holo, Unlimited before 1st Edition — among the printings
+ * that have a market price. Reverse Holo first priced every common at roughly
+ * twice its plain price (Dec 2026 live test).
+ */
+export const FINISH_RANK = ["normal", "unlimited", "holofoil", "unlimited_holofoil", "reverse_holofoil", "foil", "1st_edition", "1st_edition_holofoil", "etched"];
+const finishRank = (finish: string): number => {
+  const i = FINISH_RANK.indexOf(finish);
+  return i < 0 ? FINISH_RANK.length : i;
+};
+/** The default printing among a card's variants: priced first, then FINISH_RANK, then oldest row. */
+export function bestDefault<T extends { id: number; finish: string }>(variants: T[], priced: (v: T) => boolean): T | undefined {
+  return [...variants].sort((a, b) => Number(priced(b)) - Number(priced(a)) || finishRank(a.finish) - finishRank(b.finish) || Number(a.id) - Number(b.id))[0];
+}
 
 type TcgGroup = { groupId: number; name: string; abbreviation?: string; publishedOn?: string };
 type TcgProduct = { productId: number; name: string; cleanName?: string; imageUrl?: string; url?: string; extendedData?: Array<{ name: string; value: string }> };
@@ -337,11 +352,14 @@ export async function importGame(slug: string, opts: ImportOptions = {}): Promis
             await query("DELETE FROM price_points WHERE variant_id=$1 AND kind='market' AND is_demo=true AND grade IS NULL", [v.id]);
             progress.prices++;
           }
-          // a card needs one default printing: the best-ranked finish that exists
-          if (!variants.some((x) => x.is_default) && variants.length) {
-            const best = [...variants].sort((a, b) => (FINISH_RANK.indexOf(a.finish) + 1 || 99) - (FINISH_RANK.indexOf(b.finish) + 1 || 99))[0];
-            await query("UPDATE card_variants SET is_default=true WHERE id=$1", [best.id]);
-            best.is_default = true;
+          // a card needs one default printing (bestDefault): moved when a better one appears or loses its price
+          const pricedFinishes = new Set(
+            prices.filter((pr) => pr.marketPrice != null).map((pr) => (SUBTYPE_FINISH[pr.subTypeName.trim().toLowerCase()]?.finish ?? pr.subTypeName.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_")))
+          );
+          const best = bestDefault(variants, (x) => pricedFinishes.has(x.finish));
+          if (best && (!best.is_default || variants.filter((x) => x.is_default).length !== 1)) {
+            await query("UPDATE card_variants SET is_default = (id = $2) WHERE card_id=$1", [card.id, best.id]);
+            for (const x of variants) x.is_default = x.id === best.id;
           }
         }
 
@@ -468,6 +486,39 @@ export async function removeForeignCards(opts: { dryRun?: boolean } = {}): Promi
   });
   report.deleted = true;
   return report;
+}
+
+/**
+ * Re-pick every card's default printing with today's rule (bestDefault: a
+ * priced printing first, then FINISH_RANK). The importer keeps this up to date
+ * for the cards it touches; this fixes the whole catalog at once. Scans and
+ * inventory already matched keep the printing they were given. Returns the
+ * moves as "from → to" counts.
+ */
+export async function resetDefaultPrintings(opts: { dryRun?: boolean } = {}): Promise<{ changes: Array<{ from: string; to: string; cards: number }>; applied: boolean }> {
+  const ranked = `ranked AS (
+    SELECT v.id, v.card_id, v.finish, row_number() OVER (
+      PARTITION BY v.card_id
+      ORDER BY EXISTS (SELECT 1 FROM price_points pp WHERE pp.variant_id = v.id AND pp.kind = 'market' AND NOT pp.is_demo) DESC,
+               coalesce(array_position($1::text[], v.finish), 99), v.id) AS rn
+    FROM card_variants v)`;
+  const changes = (await query(
+    `WITH ${ranked},
+       cur AS (SELECT card_id, min(finish) AS finish, count(*) AS n FROM card_variants WHERE is_default GROUP BY card_id),
+       nw AS (SELECT card_id, finish FROM ranked WHERE rn = 1)
+     SELECT coalesce(cur.finish, '(none)') AS "from", nw.finish AS "to", count(*)::int AS cards
+     FROM nw LEFT JOIN cur USING (card_id)
+     WHERE cur.finish IS DISTINCT FROM nw.finish OR cur.n > 1
+     GROUP BY 1, 2 ORDER BY 3 DESC`,
+    [FINISH_RANK]
+  )) as Array<{ from: string; to: string; cards: number }>;
+  if (opts.dryRun || !changes.length) return { changes, applied: false };
+  await query(
+    `WITH ${ranked}
+     UPDATE card_variants v SET is_default = (r.rn = 1) FROM ranked r WHERE r.id = v.id AND v.is_default IS DISTINCT FROM (r.rn = 1)`,
+    [FINISH_RANK]
+  );
+  return { changes, applied: true };
 }
 
 /** Fire-and-forget for the owner console; progress is read back with catalogImportProgress(). */

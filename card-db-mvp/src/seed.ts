@@ -31,13 +31,14 @@ const MAGIC_SETS = ["neo"]; // Kamigawa: Neon Dynasty (foil + etched variants)
 // ---- finish maps ----------------------------------------------------------
 type FinishDef = { finish: string; label: string; rank: number };
 const PKMN_FINISH: Record<string, FinishDef> = {
-  holofoil: { finish: "holofoil", label: "Holo", rank: 0 },
-  reverseHolofoil: { finish: "reverse_holofoil", label: "Reverse Holo", rank: 1 },
-  normal: { finish: "normal", label: "Normal", rank: 2 },
-  "1stEditionHolofoil": { finish: "1st_edition_holofoil", label: "1st Edition Holo", rank: 3 },
-  "1stEditionNormal": { finish: "1st_edition", label: "1st Edition", rank: 4 },
-  unlimitedHolofoil: { finish: "unlimited_holofoil", label: "Unlimited Holo", rank: 5 },
-  unlimited: { finish: "unlimited", label: "Unlimited", rank: 6 },
+  // same order as FINISH_RANK in app/catalog-import.ts: the printing most people hold first
+  normal: { finish: "normal", label: "Normal", rank: 0 },
+  unlimited: { finish: "unlimited", label: "Unlimited", rank: 1 },
+  holofoil: { finish: "holofoil", label: "Holo", rank: 2 },
+  unlimitedHolofoil: { finish: "unlimited_holofoil", label: "Unlimited Holo", rank: 3 },
+  reverseHolofoil: { finish: "reverse_holofoil", label: "Reverse Holo", rank: 4 },
+  "1stEditionNormal": { finish: "1st_edition", label: "1st Edition", rank: 5 },
+  "1stEditionHolofoil": { finish: "1st_edition_holofoil", label: "1st Edition Holo", rank: 6 },
 };
 const MTG_FINISH: Record<string, FinishDef & { priceKey: string }> = {
   nonfoil: { finish: "normal", label: "Normal", rank: 0, priceKey: "usd" },
@@ -201,7 +202,7 @@ async function seedPokemon(gameId: number) {
         });
       }
       if (variants.length === 0) {
-        variants.push({ finish: "normal", label: "Normal", rank: 2, marketCents: null });
+        variants.push({ finish: "normal", label: "Normal", rank: 0, marketCents: null });
       }
       addCardWithVariants({
         gameId,

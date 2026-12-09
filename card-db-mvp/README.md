@@ -59,6 +59,11 @@ npm run remove:foreign [-- --yes]
                       # Foreign Black/White Border groups (sets left empty go too). Dry run
                       # without --yes; refuses while a member's collection/wishlist/inventory
                       # row points at one. Restart the server afterwards (in-memory photo index).
+npm run fix:default-printings [-- --yes]
+                      # re-pick every card's default printing (what a photo or a pasted line is
+                      # priced as when it doesn't name one): a priced printing first, then plain
+                      # before Unlimited before Holo before Reverse Holo / Foil, 1st Edition last.
+                      # The importer keeps this current; dry run without --yes.
 npm run sync:tcgcsv   # real TCGplayer market prices per PRINTING via the free TCGCSV daily
                       # mirror (~20:00 UTC refresh) + TCGplayer product ids/URLs on cards.
                       # Run daily (cron / Railway scheduled job) — each run adds a real

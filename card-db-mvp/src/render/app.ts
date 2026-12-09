@@ -896,7 +896,7 @@ async function reviewItem(item: ScanItem, batch: ScanBatch): Promise<string> {
     `data-alts="${esc(JSON.stringify(alts))}"`,
   ].join(" ");
 
-  return `<div class="review-item status-${item.status}" data-item="${item.id}" tabindex="0" ${cmpAttrs}>
+  return `<div class="review-item status-${item.status}" id="item-${item.id}" data-item="${item.id}" tabindex="0" ${cmpAttrs}>
     <div class="ri-left">
       <div class="ri-thumb${item.image_url ? " is-scan" : ""}">${scanImg ? `<img src="${esc(scanImg)}" alt="" loading="lazy">` : `<span class="noimg">?</span>`}${item.image_url ? `<span class="scan-tag">your scan</span>` : ""}</div>
       ${confBadge(item)}

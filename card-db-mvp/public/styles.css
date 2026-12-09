@@ -947,6 +947,9 @@ form.inline { display: inline; margin: 0; }
 .share-url { min-width: 280px; height: 32px; padding: 0 8px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); background: var(--surface-2); color: var(--ink); font-size: 0.82rem; }
 .pricing-table tfoot td { background: var(--surface-2); font-size: 0.9rem; }
 .pricing-table tr.unmatched td { color: var(--muted); }
+.pricing-table tr.unsure td { background: color-mix(in srgb, var(--gold) 6%, transparent); }
+.pricing-table td.card .pill.review { margin-left: 6px; vertical-align: 1px; text-decoration: none; }
+.pricing-table tfoot .pill.review { margin-left: 2px; }
 .public-pricing .ws-head { border-bottom: 1px solid var(--line); margin-bottom: 18px; padding-bottom: 14px; }
 
 /* ---- card search ---- */
