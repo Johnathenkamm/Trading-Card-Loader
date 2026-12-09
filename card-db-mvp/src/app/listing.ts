@@ -17,7 +17,6 @@ export const EBAY_TITLE_MAX = 80;
 // confirms the exact leaf in the eBay flow / pre-flight validation.
 const CATEGORY_BY_GAME: Record<string, string> = {
   pokemon: "183454",
-  "pokemon-jp": "183454",
   mtg: "38292",
   onepiece: "183454",
   yugioh: "31395",

@@ -56,9 +56,10 @@ export type VisionOptions = { game?: string; language?: string };
 // its Japanese S4 twin), so with "Any game" the batch's language picks the
 // edition: an EN batch never resolves to a Japanese card, a JP batch never to
 // the English one. Choosing the edition's Database explicitly still wins.
-const LANGUAGE_EDITIONS: Record<string, { of: string; language: string }> = {
-  "pokemon-jp": { of: "pokemon", language: "JP" },
-};
+// Empty since Dec 2026: the catalog is English only, so the Japanese Pokémon
+// edition ("pokemon-jp": { of: "pokemon", language: "JP" }) was removed, and an
+// entry for a missing edition would hide its English game from that language.
+const LANGUAGE_EDITIONS: Record<string, { of: string; language: string }> = {};
 
 /** Which games a photo may match: `only` one, or everything not in `exclude`. */
 export function photoGamePool(opts: VisionOptions = {}): { only: string | null; exclude: Set<string> } {

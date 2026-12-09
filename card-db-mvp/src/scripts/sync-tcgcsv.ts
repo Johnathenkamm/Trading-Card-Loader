@@ -36,7 +36,6 @@ const BASE = process.env.TCGCSV_BASE ?? "https://tcgcsv.com/tcgplayer";
 // (same ids as CATALOG_GAMES in src/app/catalog-import.ts).
 const CATEGORY_BY_GAME: Record<string, number> = {
   pokemon: 3,
-  "pokemon-jp": 85,
   onepiece: 68,
   mtg: 1,
 };

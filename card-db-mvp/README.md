@@ -43,14 +43,21 @@ npm start           # serves http://localhost:5173
 Data pipelines (run any time; all are re-runnable):
 
 ```bash
-npm run import:catalog -- pokemon|pokemon-jp|onepiece|all [--force] [--groups=id,id] [--no-hash]
+npm run import:catalog -- pokemon|onepiece|mtg|all [--force] [--groups=id,id] [--no-hash]
                       # GROW the catalog straight into Postgres from TCGCSV (TCGplayer's free
-                      # daily mirror): every set of the game (Pokémon = category 3, Japanese
-                      # Pokémon = 85, One Piece = 68), one card per single product, one printing per price sub-type,
+                      # daily mirror): every set of the game (Pokémon = category 3, One Piece =
+                      # 68, Magic = 1), one card per single product (numberless singles such as
+                      # Alpha–Weatherlight Magic and DON!! cards included; code cards and
+                      # foreign-language printings left out), one printing per price sub-type,
                       # today's prices, then the photo-ID hashes for the new cards. Incremental:
                       # sets already imported are skipped unless --force. Never touches member
                       # tables. The owner console runs the same thing from /admin/catalog (the
                       # only way on Railway, which has no shell to the database).
+npm run remove:japanese [-- --yes]
+                      # the catalog is English only: delete the old Japanese Pokémon game and
+                      # the Japanese printings inside the English categories. Dry run without
+                      # --yes; refuses while a member's collection/wishlist/inventory row points
+                      # at one. Restart the server afterwards (in-memory photo index).
 npm run sync:tcgcsv   # real TCGplayer market prices per PRINTING via the free TCGCSV daily
                       # mirror (~20:00 UTC refresh) + TCGplayer product ids/URLs on cards.
                       # Run daily (cron / Railway scheduled job) — each run adds a real
@@ -143,9 +150,8 @@ archive reaches 2018 — bought, not built).
 The demo seed covers Pokémon **Base Set** + **Vivid Voltage** and Magic
 **Kamigawa: Neon Dynasty** (~607 cards). The real catalog comes from
 `npm run import:catalog` (or the owner console's Catalog page): **all of
-Pokémon, Japanese Pokémon and One Piece** from TCGCSV, ~220 + ~460 + ~90 sets.
-Japanese cards are their own game ("Pokemon Japanese", printings tagged JP),
-including the numberless vintage sets and promos. Cards imported
+Pokémon, One Piece and Magic** from TCGCSV, ~220 + ~90 + ~460 sets, English
+printings only (the Japanese Pokémon catalog was removed in Dec 2026). Cards imported
 that way carry TCGplayer's product id, URL and 200w/400w images; the seeded
 sets are adopted by their cached group id, keeping their higher-quality
 provider images. `seed` + `pg:migrate` remain a **demo-only** bootstrap — the

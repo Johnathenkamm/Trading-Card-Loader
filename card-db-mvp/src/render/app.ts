@@ -55,12 +55,11 @@ export function ebayHandoff(mode: "full" | "compact" = "full"): string {
 
 /**
  * The "Game" select on the upload pages: which game the photos are from.
- * Pokémon first (English, then Japanese), One Piece next (the client's focus
- * games), then the rest of the catalog; games the catalog doesn't hold yet
- * are left out.
+ * Pokémon first, One Piece next (the client's focus games), then the rest of
+ * the catalog; games the catalog doesn't hold yet are left out.
  */
 export function gameOptions(games: Game[], selected = ""): string {
-  const order = ["pokemon", "pokemon-jp", "onepiece", "mtg"];
+  const order = ["pokemon", "onepiece", "mtg"];
   const have = new Map(games.map((g) => [g.slug, g]));
   const rows: Array<{ slug: string; name: string; enabled: boolean }> = [];
   for (const s of order) {

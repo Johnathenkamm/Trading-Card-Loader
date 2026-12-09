@@ -14,15 +14,17 @@
 // Railway (where no shell reaches the database) — /admin/catalog — or via
 // `npm run import:catalog -- pokemon|onepiece|all [--force] [--groups=id,id]`.
 //
-// Per group (= set): products with a "Number" extended field are singles;
-// sealed products (boxes, packs, decks) are skipped. Each single becomes a
+// Per group (= set): products with a "Number" extended field are singles, and
+// so are numberless ones that carry a rarity or card type (isCatalogSingle);
+// sealed products (boxes, packs, decks) and code cards are skipped, and so are
+// foreign-language printings (isForeignPrinting). Each single becomes a
 // card, each price sub-type (Normal / Holofoil / Reverse Holofoil / Foil …)
 // a variant, and today's market/low/mid/high prices land as price_points
 // exactly the way sync:tcgcsv writes them. Parallel / alternate-art One Piece
 // printings are separate TCGplayer products sharing a collector number; they
 // stay separate cards (name carries the "(Parallel)" suffix).
 
-import { query, one } from "../pg.ts";
+import { query, one, tx } from "../pg.ts";
 import { slugify, numberSort, sleep } from "../util.ts";
 import { buildHashIndex, ensureHashIndexSchema } from "./hashindex.ts";
 import { buildEmbedIndex, embedIndexCoverage } from "./embedindex.ts";
@@ -36,22 +38,46 @@ export type CatalogGame = {
   sort: number;
   /** Printed language of every card in the category (card_variants.language); default EN. */
   language?: string;
-  /**
-   * Also import singles that carry no collector number. Vintage Japanese sets
-   * (1996–2000) and many JP promos were printed without one; TCGplayer still
-   * lists them with a CardType, which sealed products never have.
-   */
-  numberlessSingles?: boolean;
 };
+// English only (Dec 2026): every user is an English speaker, so the Japanese
+// Pokémon catalog (TCGplayer category 85) was removed, and the Japanese twins
+// it held were the main source of wrong photo matches.
 export const CATALOG_GAMES: Record<string, CatalogGame> = {
   pokemon: { slug: "pokemon", name: "Pokemon", category: 3, sort: 0 },
-  // TCGplayer's "Pokemon Japan" category: its own database, like CardUploader's
-  // "Pokemon Japanese" — same art as many English cards, different printing,
-  // language and price. sort 0 + name order puts it right after Pokemon.
-  "pokemon-jp": { slug: "pokemon-jp", name: "Pokemon Japanese", category: 85, sort: 0, language: "JP", numberlessSingles: true },
   onepiece: { slug: "onepiece", name: "One Piece Card Game", category: 68, sort: 1 },
   mtg: { slug: "mtg", name: "Magic: The Gathering", category: 1, sort: 2 },
 };
+
+/**
+ * A Japanese printing listed inside an English category: "Abrade (JP Alternate
+ * Art)", "Dinosaur Token [JP Exclusive]", "Forest (301) - JP Full Art",
+ * "Bartholomew Kuma (Japanese Version 3rd Anniversary Set)", "Goblin Mutant
+ * (Hobby Japan Reprint)". Matched on the marker in brackets (or the " - JP"
+ * suffix) so card names themselves never trip it.
+ */
+export const JAPANESE_PRINTING = /[([][^)\]]*\b(japanese|japan|jp|jpn)\b[^)\]]*[)\]]|\s-\s*JP\b/i;
+/** Other foreign-language printings: "Abomination (French)", "Pikachu (German)". */
+const OTHER_LANGUAGE_PRINTING = /[([][^)\]]*\b(french|german|italian|spanish|portuguese|russian|korean|chinese)\b[^)\]]*[)\]]/i;
+/** TCGplayer groups that hold only foreign-language cards (Magic). */
+const FOREIGN_GROUP = /\(foreign (black|white) border\)|^renaissance$|^rinascimento$/i;
+
+export function isForeignPrinting(productName: string): boolean {
+  return JAPANESE_PRINTING.test(productName) || OTHER_LANGUAGE_PRINTING.test(productName);
+}
+
+/**
+ * Is this TCGplayer product a physical single card? Anything with a collector
+ * number is. So is a card printed without one: all of Magic from Alpha to
+ * Weatherlight (and the Revised duals), One Piece DON!! cards, Pokémon basic
+ * energies, jumbo and trophy cards. Those still carry a Rarity or a card type,
+ * which sealed products (boxes, packs, decks) never do. Code cards (Pokémon TCG
+ * Live, MTG Arena) carry card fields too but aren't physical cards.
+ */
+export function isCatalogSingle(p: TcgProduct): boolean {
+  if (/\bcode card\b/i.test(p.name) || /code card/i.test(ext(p, "Rarity") ?? "")) return false;
+  if (ext(p, "Number")) return true;
+  return !!(ext(p, "Rarity") || ext(p, "CardType") || ext(p, "Card Type"));
+}
 
 // TCGCSV subTypeName -> our finish vocabulary (mirrors sync-tcgcsv.ts).
 const SUBTYPE_FINISH: Record<string, { finish: string; label: string }> = {
@@ -211,13 +237,13 @@ export async function importGame(slug: string, opts: ImportOptions = {}): Promis
       try {
         const metaKey = `catalog:tcgcsv:${grp.groupId}`;
         const seen = await one<{ value: string }>("SELECT value FROM meta WHERE key=$1", [metaKey]);
-        if (seen && !opts.force) {
+        if ((seen && !opts.force) || FOREIGN_GROUP.test(grp.name.trim())) {
           progress.skipped++;
           progress.groupsDone++;
           continue;
         }
         const [productsRaw, pricesRaw] = await Promise.all([fetchJson(`${BASE}/${g.category}/${grp.groupId}/products`), fetchJson(`${BASE}/${g.category}/${grp.groupId}/prices`)]);
-        const singles = (results(productsRaw) as TcgProduct[]).filter((p) => ext(p, "Number") || (g.numberlessSingles && ext(p, "CardType")));
+        const singles = (results(productsRaw) as TcgProduct[]).filter((p) => isCatalogSingle(p) && !isForeignPrinting(p.name));
         if (!singles.length) {
           await query("INSERT INTO meta (key, value) VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value", [metaKey, JSON.stringify({ singles: 0, at: day })]);
           progress.groupsDone++;
@@ -355,6 +381,79 @@ export async function importGame(slug: string, opts: ImportOptions = {}): Promis
     progress.finishedAt = new Date().toISOString();
   }
   return progress;
+}
+
+export type JapaneseRemoval = {
+  /** the old Japanese Pokémon game (slug pokemon-jp), if it is still there */
+  game: { sets: number; cards: number } | null;
+  /** Japanese printings inside the English categories, by game slug */
+  printings: Record<string, number>;
+  cards: number;
+  /** scans matched to one of them: they go back to "needs review" */
+  scansUnmatched: number;
+  /** member rows (collection, wishlist, inventory…) that would block the delete */
+  blocked: Array<{ table: string; column: string; rows: number }>;
+  deleted: boolean;
+};
+
+/**
+ * Delete every Japanese card: the Japanese Pokémon game imported in Oct 2026
+ * (TCGplayer category 85) and the Japanese printings TCGplayer lists inside the
+ * English categories (JAPANESE_PRINTING). Variants, prices and both photo-ID
+ * indexes go with them (ON DELETE CASCADE); a scan matched to one falls back to
+ * "needs review" (scan_items.matched_* are ON DELETE SET NULL). Nothing is
+ * deleted while a member's collection, wishlist or inventory row points at one
+ * of the cards. A running server keeps its in-memory embedding index until it
+ * restarts, so restart it after a real run.
+ */
+export async function removeJapaneseCards(opts: { dryRun?: boolean } = {}): Promise<JapaneseRemoval> {
+  const game = await one<{ id: number }>("SELECT id FROM games WHERE slug='pokemon-jp'");
+  const gameCards = game ? ((await query("SELECT c.id FROM cards c JOIN sets s ON s.id=c.set_id WHERE s.game_id=$1", [game.id])) as Array<{ id: number }>).map((r) => Number(r.id)) : [];
+  const gameSets = game ? ((await query("SELECT tcgplayer_group_id FROM sets WHERE game_id=$1", [game.id])) as Array<{ tcgplayer_group_id: number | null }>) : [];
+  // the broad SQL net, then the exact JS marker test the importer uses
+  const named = (await query(
+    `SELECT c.id, c.name, g.slug FROM cards c JOIN sets s ON s.id=c.set_id JOIN games g ON g.id=s.game_id
+     WHERE g.slug <> 'pokemon-jp' AND c.name ~* '(japan|\\mjpn?\\M)'`
+  )) as Array<{ id: number; name: string; slug: string }>;
+  const printing = named.filter((r) => JAPANESE_PRINTING.test(r.name));
+  const printings: Record<string, number> = {};
+  for (const r of printing) printings[r.slug] = (printings[r.slug] ?? 0) + 1;
+  const ids = [...gameCards, ...printing.map((r) => Number(r.id))];
+
+  // Every column that references cards/card_variants without cascading (member data).
+  const fks = (await query(
+    `SELECT tc.table_name, kcu.column_name, ccu.table_name AS ref_table
+     FROM information_schema.table_constraints tc
+     JOIN information_schema.key_column_usage kcu ON kcu.constraint_name=tc.constraint_name AND kcu.table_schema=tc.table_schema
+     JOIN information_schema.constraint_column_usage ccu ON ccu.constraint_name=tc.constraint_name AND ccu.table_schema=tc.table_schema
+     JOIN information_schema.referential_constraints rc ON rc.constraint_name=tc.constraint_name AND rc.constraint_schema=tc.table_schema
+     WHERE tc.constraint_type='FOREIGN KEY' AND tc.table_schema='public' AND ccu.table_name IN ('cards','card_variants')
+       AND rc.delete_rule IN ('NO ACTION','RESTRICT')`
+  )) as Array<{ table_name: string; column_name: string; ref_table: string }>;
+  const blocked: JapaneseRemoval["blocked"] = [];
+  for (const f of fks) {
+    const target = f.ref_table === "cards" ? "= ANY($1::bigint[])" : "IN (SELECT id FROM card_variants WHERE card_id = ANY($1::bigint[]))";
+    const n = await one<{ n: number }>(`SELECT count(*)::int AS n FROM "${f.table_name}" WHERE "${f.column_name}" ${target}`, [ids]);
+    if (n && n.n > 0) blocked.push({ table: f.table_name, column: f.column_name, rows: n.n });
+  }
+  const scans = await one<{ n: number }>("SELECT count(*)::int AS n FROM scan_items WHERE matched_card_id = ANY($1::bigint[])", [ids]).catch(() => ({ n: 0 }));
+
+  const report: JapaneseRemoval = {
+    game: game ? { sets: gameSets.length, cards: gameCards.length } : null,
+    printings, cards: ids.length, scansUnmatched: scans?.n ?? 0, blocked, deleted: false,
+  };
+  if (opts.dryRun || blocked.length || !ids.length) return report;
+
+  await tx(async (c) => {
+    const metaKeys = gameSets.filter((s) => s.tcgplayer_group_id != null).map((s) => `catalog:tcgcsv:${s.tcgplayer_group_id}`);
+    await c.query("DELETE FROM meta WHERE key = ANY($1::text[]) OR key = 'catalog_import_pokemon-jp'", [metaKeys]);
+    // their match is about to be nulled (ON DELETE SET NULL): back to the review queue
+    if (report.scansUnmatched) await c.query("UPDATE scan_items SET status='needs_review' WHERE matched_card_id = ANY($1::bigint[]) AND status IN ('matched','approved')", [ids]);
+    if (printing.length) await c.query("DELETE FROM cards WHERE id = ANY($1::bigint[])", [printing.map((r) => r.id)]);
+    if (game) await c.query("DELETE FROM games WHERE id=$1", [game.id]); // cascades sets → cards → variants → prices
+  });
+  report.deleted = true;
+  return report;
 }
 
 /** Fire-and-forget for the owner console; progress is read back with catalogImportProgress(). */

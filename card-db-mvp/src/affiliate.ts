@@ -67,10 +67,11 @@ export function ebayLink(url: string, customid = "cardindex"): string {
  * is why "eBay sold" so often came back empty. Parenthesised catalog suffixes
  * are cleaned up because eBay reads "(a, b)" as an OR group: "(060)" repeats
  * the collector number and is dropped; "(Alternate Art)" keeps its words.
- * A Japanese card adds "japanese": its name and number are the same as the
- * English printing's, and eBay sellers title JP cards with the word.
+ * A game that is a language edition of another adds that language's word
+ * (the Japanese Pokémon catalog used to add "japanese"; it was removed in Dec
+ * 2026 when the catalog became English only).
  */
-const QUERY_WORD_BY_GAME: Record<string, string> = { "pokemon-jp": "japanese" };
+const QUERY_WORD_BY_GAME: Record<string, string> = {};
 
 export function ebayCardQuery(name: string, number?: string | null, gameSlug?: string | null): string {
   const n = (name ?? "")

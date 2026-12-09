@@ -121,8 +121,8 @@ function header(searchValue = ""): string {
 </header>`;
 }
 
-// The footer names the client's focus games. Japanese Pokémon and One Piece
-// only get a link once the catalog holds them (a missing game 404s); the list is refreshed in
+// The footer names the client's focus games. One Piece only gets a link once
+// the catalog holds it (a missing game 404s); the list is refreshed in
 // the background at most every five minutes, so page() stays synchronous.
 let catalogGames: Set<string> | null = null;
 let catalogGamesAt = 0;
@@ -148,7 +148,6 @@ function footer(): string {
     <div>
       <h4>Browse</h4>
       <a href="/g/pokemon">Pokémon</a>
-      ${hasGame("pokemon-jp") ? `<a href="/g/pokemon-jp">Japanese Pokémon</a>` : ""}
       ${hasGame("onepiece") ? `<a href="/g/onepiece">One Piece</a>` : ""}
       <a href="/browse">All sets</a>
       <a href="/search">Search</a>

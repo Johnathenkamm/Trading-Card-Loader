@@ -619,7 +619,7 @@ export function renderAdminCatalog(stats: CatalogGameStats[], p: ImportProgress,
         <pre class="import-log">${esc(p.log.slice(-30).join("\n"))}</pre>
         ${p.running ? `<p class="hint">This page refreshes itself every 5 seconds while the import runs.</p>` : ""}
       </div>`
-    : `<div class="ws-panel"><div class="ws-panel-head"><h2>No import since the last restart</h2></div><p class="hint">Press <b>Import</b> on a game. Pokémon is ~220 TCGplayer groups (sets, promos, trainer kits), Japanese Pokémon ~460 and One Piece ~90; a first import takes several minutes, then every new card image is prepared for photo matching, which takes longer. Re-running only fetches sets that were not imported before; <b>force</b> refreshes everything.</p></div>`;
+    : `<div class="ws-panel"><div class="ws-panel-head"><h2>No import since the last restart</h2></div><p class="hint">Press <b>Import</b> on a game. Pokémon is ~220 TCGplayer groups (sets, promos, trainer kits), One Piece ~90 and Magic ~460; a first import takes several minutes, then every new card image is prepared for photo matching, which takes longer. Re-running only fetches sets that were not imported before; <b>force</b> refreshes everything.</p></div>`;
 
   const html = `<div class="wrap ws">
     ${adminHead("catalog", "Catalog", "Every game, set and card the site knows. Card data and market prices: TCGplayer, updated daily.")}
