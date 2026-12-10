@@ -8,7 +8,7 @@
 
 import { query, one, toPg } from "./pg.ts";
 import type { Card } from "./db.ts";
-import { parseInput, numberNamesSet } from "./app/identify.ts";
+import { parseInput, numberNamesSet, numberWordPattern } from "./app/identify.ts";
 import { numberSort, matchSet } from "./util.ts";
 import type { SetName } from "./util.ts";
 
@@ -180,7 +180,12 @@ function buildWhere(
       }
     }
     const ns = p.number != null ? numberSort(p.number) : null;
-    if (ns != null) {
+    // with name words, the number may be one of them ("Mr.13 & Ms.Friday", "Swamp (135)")
+    const inName = ns != null && terms.length ? numberWordPattern(p.number!) : null;
+    if (ns != null && inName) {
+      cond.push("(c.number_sort = ? OR lower(c.name) ~ ?)");
+      params.push(ns, inName);
+    } else if (ns != null) {
       cond.push("c.number_sort = ?");
       params.push(ns);
     }

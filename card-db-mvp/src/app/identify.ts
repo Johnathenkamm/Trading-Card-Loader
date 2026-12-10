@@ -133,8 +133,8 @@ function setWordStarts(s: string, sets: SetName[]): Set<number> {
   return new Set(m ? words.slice(m.at, m.at + m.len).map((w) => w.index!) : []);
 }
 
-/** A set-prefixed collector number ("EB02-005", "OP11-117", "ST01-001") names its set already. */
-export const numberNamesSet = (n: string | null | undefined): boolean => !!n && /^[a-z]{1,4}\d{1,3}-\d{1,4}$/i.test(n);
+/** A set-prefixed collector number ("EB02-005", "OP11-117", "ST01-001", promo "P-085") names its set already. */
+export const numberNamesSet = (n: string | null | undefined): boolean => !!n && /^[a-z]{1,4}\d{0,3}-\d{1,4}$/i.test(n);
 
 /** `sets` (every set's slug + name) lets a number that ends a set name stay part of it. */
 export function parseInput(raw: string, opts: { sets?: SetName[] } = {}): Parsed {
@@ -195,10 +195,12 @@ export function parseInput(raw: string, opts: { sets?: SetName[] } = {}): Parsed
     }
   }
 
-  // number: "#119", "020/189", "4/102", One Piece "OP11-117" / "EB02-005" / "ST01-001",
+  // number: "#119", "020/189", "4/102", One Piece "OP11-117" / "EB02-005" / "ST01-001" / "P-085",
   // else a lone "SV049" or integer. A set name can end in a lone number too
   // ("Modern Horizons 3", "Jumpstart 2022", "SV10: Destined Rivals"): given the
-  // sets, one inside the set the words spell stays a set word.
+  // sets, one inside the set the words spell stays a set word. Of several, the
+  // last is the number: one before it is the name's ("Michelangelo, Weirdness
+  // to 11 (Showcase) 288", "Gardevoir ex - 2004 (Kevin Nguyen) 7").
   let number: string | null = null;
   const take = (m: RegExpMatchArray): string => {
     s = s.slice(0, m.index) + " " + s.slice(m.index! + m[0].length);
@@ -206,14 +208,13 @@ export function parseInput(raw: string, opts: { sets?: SetName[] } = {}): Parsed
   };
   const explicit =
     s.match(/#\s*([a-z]{0,3}\d+[a-z]?(?:\/\d+)?)/i) ||
-    s.match(/\b([a-z]{1,3}\d{1,2}-\d{3})\b/i) ||
+    s.match(/\b([a-z]{1,3}\d{0,2}-\d{3})\b/i) ||
     s.match(/\b(\d{1,4}\/\d{1,4})\b/);
   if (explicit) number = take(explicit);
   else {
     const inSet = opts.sets ? setWordStarts(s, opts.sets) : null;
-    const lone = [...s.matchAll(/\b([a-z]{1,3}\d{1,4})\b/gi), ...s.matchAll(/\b(\d{1,4})\b/g)].find(
-      (m) => !inSet?.has(m.index!)
-    );
+    const last = (re: RegExp) => [...s.matchAll(re)].filter((m) => !inSet?.has(m.index!)).pop();
+    const lone = last(/\b([a-z]{1,3}\d{1,4})\b/gi) ?? last(/\b(\d{1,4})\b/g);
     if (lone) number = take(lone);
   }
 
@@ -267,6 +268,21 @@ function numberMatch(want: string | null, have: string | null): number | null {
   if (!numberIsQualified(w)) return 1; // "4" vs "4/102": nothing typed that could disagree
   if (!numberIsQualified(h)) return 0.8; // card stores a bare index
   return 0.35; // same index, different set prefix or card count
+}
+
+/**
+ * A typed number can be a word of the card's name instead of its collector
+ * number ("Mr.13 & Ms.Friday", "Swamp (135)", "Gardevoir ex - 2004 (…)"). This
+ * pattern finds it in a lower-cased name, leading zeros aside — in JS and in
+ * Postgres alike. null for a number no name spells ("4/102", "OP01-024").
+ */
+export function numberWordPattern(number: string): string | null {
+  const m = number.toLowerCase().match(/^([a-z]*)(\d+)$/);
+  return m ? `(^|[^a-z0-9])${m[1]}0*${parseInt(m[2], 10)}($|[^a-z0-9])` : null;
+}
+function nameHasNumber(name: string, number: string | null): boolean {
+  const p = number ? numberWordPattern(number) : null;
+  return !!p && new RegExp(p).test(name.toLowerCase());
 }
 
 type Row = {
@@ -353,7 +369,9 @@ function tokenMatches(a: string, b: string): boolean {
 }
 
 function scoreRow(parsed: Parsed, row: Row): number {
-  const inputTokens = parsed.nameTerms;
+  // a typed number that is a word of this card's name counts as a name word, and as matched
+  const numberInName = nameHasNumber(row.name, parsed.number);
+  const inputTokens = numberInName ? [...parsed.nameTerms, parsed.number!.toLowerCase()] : parsed.nameTerms;
   const nameTokens = tokenize(row.name);
   const haystack = tokenize(`${row.name} ${row.set_name} ${row.game_name}`);
 
@@ -366,7 +384,7 @@ function scoreRow(parsed: Parsed, row: Row): number {
   const precision = inputTokens.length ? covered.length / inputTokens.length : recall;
 
   // whole-string similarity as a tie-breaker on close names
-  const joined = inputTokens.join(" ");
+  const joined = parsed.nameTerms.join(" ");
   const nm = row.name.toLowerCase();
   const strSim = joined ? Math.max(0, 1 - levenshtein(joined, nm) / Math.max(joined.length, nm.length)) : 0;
 
@@ -378,6 +396,7 @@ function scoreRow(parsed: Parsed, row: Row): number {
     const m = numberMatch(parsed.number, row.number);
     if (m != null) numberScore = m;
     else if (numericPart(parsed.number) != null && row.number == null) numberScore = 0.2;
+    if (numberInName) numberScore = 1;
   }
 
   let wText = 0.75,
@@ -460,13 +479,16 @@ export async function identify(raw: string, opts: IdentifyOptions = {}): Promise
   }
 
   let fetched = await fetchRows(parsed);
-  // The set guess was wrong if no card in it carries the typed number, or none
-  // shares a word with the typed name: the name's own words looked like a set
+  // The set guess was wrong if no card in it carries the typed number (as its
+  // number or in its name: "Swamp (135)"), or none shares a word with the
+  // typed name: the name's own words looked like a set
   // ("Monkey.D.Luffy (Event Pack Vol. 9)" is no card of "ST-08: Starter Deck 8
   // Monkey.D.Luffy"; only a number fallback found anything there). Drop it,
   // and a number it took as a set word is the card's again.
   if (parsed.setSlug) {
-    const hasNumber = !parsed.number || fetched.some((r) => (numberMatch(parsed.number, r.number) ?? 0) >= 0.8);
+    const hasNumber =
+      !parsed.number ||
+      fetched.some((r) => (numberMatch(parsed.number, r.number) ?? 0) >= 0.8 || nameHasNumber(r.name, parsed.number));
     const words = parsed.nameTerms.filter((t) => t.length >= 3);
     const named = !words.length || fetched.some((r) => tokenize(r.name).some((t) => words.some((w) => tokenMatches(w, t))));
     if (!hasNumber || !named) {
