@@ -422,6 +422,51 @@ function regularTwin(idx: EmbedIndex, best: { game: string; row: number; sim: nu
   return twins.find((t) => g.ids[t.row] === hashCardId) ?? twins.find((t) => sameNumber(t.row)) ?? twins[0] ?? null;
 }
 
+// ---- vintage Magic: Collector's / International Edition ---------------------
+// Their catalog pictures pull vintage photos towards them: a photo of a Revised
+// Tundra scored 0.77 against "Tundra (CE)" and 0.64 against the Revised card,
+// and a Fourth Edition Benalish Hero landed on "Power Leak (CE)" (Dec 2026
+// tests). Alpha, Beta, Unlimited, Revised, Fourth and Summer Magic print the
+// same artwork in a frame a photo can't tell apart either, so the scanner
+// can't pick the printing; it can stop the gold-bordered reproduction from
+// winning by default, and list the printings for the seller to choose.
+const REPRODUCTION_SETS = new Set(["Collector's Edition", "International Edition"]);
+/** A reproduction's picture vs the same card's original printings: median 0.80–0.85 (min
+ *  ~0.66); vs later printings with new artwork (Secret Lair, The List, Commander) 0.55–0.70. */
+const ORIGINAL_ART = 0.75;
+/** How far below the reproduction the original printing may score on the photo. */
+const REPRODUCTION_GAP = 0.15;
+/** A photo this close to the reproduction's own picture is that card (a flatbed scan of a
+ *  Collector's Edition card); in testing, phone photos of other printings landed on it at
+ *  0.68–0.89, and clean scans of Collector's Edition cards at 0.95+. */
+const KEEP_REPRODUCTION = 0.9;
+/** Later special printings of the same artwork: offered in review, never put on top
+ *  (in testing they took the top spot from Alpha–Fourth photos and gained nothing). */
+const NOT_DEFAULT_SETS = new Set(["30th Anniversary Edition", "Introductory Two-Player Set", "World Championship Decks"]);
+
+type Hit = { game: string; row: number; sim: number };
+/**
+ * When the embedding picked a Collector's or International Edition card: the
+ * best-scoring original printing of that card — the same name without "(CE)",
+ * so "Mountain (B) (CE)" is Alpha's "Mountain (B)" — plus every printing with
+ * that artwork (the other reproduction too) to offer in review. Null = keep the pick.
+ */
+function originalPrinting(idx: EmbedIndex, best: Hit, q: Float32Array): { pick: Hit; others: Hit[] } | null {
+  const g = idx.games.get(best.game)!;
+  const m = g.meta[best.row];
+  if (!REPRODUCTION_SETS.has(m.set_name) || best.sim >= KEEP_REPRODUCTION) return null;
+  const plain = m.name.replace(/\s*\((CE|IE)\)/i, "").trim().toLowerCase();
+  const printings = (g.byName.get(nameKey(m.name)) ?? [])
+    .filter((r) => r !== best.row && rowCos(g, idx.dim, best.row, r) >= ORIGINAL_ART)
+    .map((r) => ({ game: best.game, row: r, sim: rowSim(g, idx.dim, q, r) }))
+    .sort((a, b) => b.sim - a.sim);
+  const pick = printings.find((p) => {
+    const pm = g.meta[p.row];
+    return pm.name.trim().toLowerCase() === plain && !REPRODUCTION_SETS.has(pm.set_name) && !NOT_DEFAULT_SETS.has(pm.set_name) && best.sim - p.sim <= REPRODUCTION_GAP;
+  });
+  return pick ? { pick, others: printings.filter((p) => p !== pick) } : null;
+}
+
 class EmbedProvider implements VisionProvider {
   readonly name = "embed";
   private hash = new HashProvider();
@@ -489,6 +534,16 @@ class EmbedProvider implements VisionProvider {
       best = twin;
       confidence = Math.min(confidence, 0.85);
     }
+    // Vintage Magic (originalPrinting): an original printing on top, the
+    // reproduction next, then the other printings by how well they match.
+    const original = twin ? null : originalPrinting(idx, best, q);
+    let printings: Hit[] = [];
+    if (original) {
+      second = best;
+      best = original.pick;
+      printings = original.others;
+      confidence = Math.min(confidence, 0.85);
+    }
 
     const at = (h: { game: string; row: number }) => ({ id: idx.games.get(h.game)!.ids[h.row], m: idx.games.get(h.game)!.meta[h.row] });
     const b = at(best);
@@ -524,6 +579,9 @@ class EmbedProvider implements VisionProvider {
                 same_number: normNumber(b.m.number) === normNumber(idx.games.get(second.game)!.meta[second.row].number),
               }
             : null,
+        // vintage Magic: the reproduction the embedding picked, and the other printings to offer
+        reprint_of: original && second ? { card_id: s!.id, sim: +second.sim.toFixed(4), gap: +(second.sim - best.sim).toFixed(4) } : null,
+        alternates: original && s ? [s.id, ...printings.slice(0, 4).map((p) => idx.games.get(p.game)!.ids[p.row])] : [],
         hash: hashed?.raw ?? null,
       },
     };
@@ -679,7 +737,9 @@ export async function visionIdentify(
   const visionHint = vision ? (vision.hintText || (vision.labels ? labelsToHint(vision.labels) : "")) : "";
   if (visionHint && visionHint.trim()) {
     let result = await identify(visionHint, opts);
-    const raw = vision?.raw as { card_id?: number; distance?: number; runner_up?: { card_id: number; distance: number; hint?: string } | null } | undefined;
+    const raw = vision?.raw as
+      | { card_id?: number; distance?: number; runner_up?: { card_id: number; distance: number; hint?: string } | null; alternates?: number[] }
+      | undefined;
     const pinned = raw?.card_id;
     // The recognizer named an exact card but the text lookup of its hint didn't
     // find it — "Unsettling Twins 38 Duskmourn: House of Horror" once read as the
@@ -725,6 +785,16 @@ export async function visionIdentify(
       if (c < AUTO_THRESHOLD && ru && raw?.distance != null && ru.distance - raw.distance < 2 && ![best, ...alternatives].some((a) => a.card_id === ru.card_id)) {
         const alt = await candidateFor(ru.card_id, c);
         if (alt) alternatives = [alt, ...alternatives].slice(0, 4);
+      }
+      // Vintage Magic (originalPrinting): the reproduction the embedding picked,
+      // then the card's other printings by how well they match the photo, so
+      // the right one is a click away.
+      const printings = (raw?.alternates ?? []).filter((id) => id !== best.card_id);
+      if (c < AUTO_THRESHOLD && printings.length) {
+        const have = new Map(alternatives.map((a) => [a.card_id, a]));
+        const ordered = await Promise.all(printings.map(async (id) => have.get(id) ?? (await candidateFor(id, c))));
+        const first = ordered.filter((a): a is NonNullable<typeof a> => !!a);
+        alternatives = [...first, ...alternatives.filter((a) => !printings.includes(a.card_id))].slice(0, 5);
       }
       // Their text scores are as inflated as the best's; the photo caps them too.
       alternatives = alternatives.map((a) => ({ ...a, score: Math.min(a.score, c) }));
