@@ -95,6 +95,8 @@ const GAME_WORDS: Record<string, string> = {
 
 type ParsedQuery = {
   terms: string[];
+  /** terms with the set's words left in: for when the set guess finds nothing */
+  termsNoSet: string[];
   gameFromQuery?: string;
   grade?: string;
   number?: string;
@@ -108,45 +110,55 @@ type ParsedQuery = {
 // matchSet lives in util.ts so identify.ts can use it too without a cycle.
 
 async function parseQuery(raw: string): Promise<ParsedQuery> {
-  if (!raw.trim()) return { terms: [] };
+  if (!raw.trim()) return { terms: [], termsNoSet: [] };
   // Full structured parse (grade, finish, condition, language, number, qty) —
   // the same language the seller workspace's identify() speaks. The sets keep
   // a number that ends a set name ("modern horizons 3") out of the number.
   const sets = (await query("SELECT slug, name FROM sets")) as SetName[];
   const p = parseInput(raw, { sets });
-  let terms = p.nameTerms;
 
-  let gameFromQuery: string | undefined;
-  // "one piece" is two tokens; fold them before the single-word game check
-  for (let i = 0; i + 1 < terms.length; i++) {
-    if (terms[i] === "one" && terms[i + 1] === "piece") {
-      terms.splice(i, 2, "onepiece");
-      break;
-    }
-  }
-  terms = terms.filter((w) => {
-    if (GAME_WORDS[w] && !gameFromQuery) {
-      gameFromQuery = GAME_WORDS[w];
-      return false;
-    }
-    return true;
-  });
-
-  // As in identify(): a set-prefixed number ("OP01-024") names its set, so
-  // name words that look like a set ("Monkey.D.Luffy") stay name words.
+  // The set first, game words still in: some set names start with them ("One
+  // Piece Promotion Cards", "Pokemon GO"). As in identify(), a set-prefixed
+  // number ("OP01-024") names its set, so name words that look like a set
+  // ("Monkey.D.Luffy") stay name words.
   let setSlug: string | undefined;
   let setLabel: string | undefined;
-  if (terms.length && !numberNamesSet(p.number)) {
-    const m = matchSet(terms, sets);
+  let setTerms = p.nameTerms;
+  if (p.nameTerms.length && !numberNamesSet(p.number)) {
+    const m = matchSet(p.nameTerms, sets);
     if (m) {
       setSlug = m.slug;
       setLabel = m.label;
-      terms = m.terms;
+      setTerms = m.terms;
     }
   }
 
+  // Then the game: "one piece" is two tokens; fold them before the single-word check
+  let gameFromQuery: string | undefined;
+  const dropGame = (list: string[]): string[] => {
+    const t = [...list];
+    for (let i = 0; i + 1 < t.length; i++) {
+      if (t[i] === "one" && t[i + 1] === "piece") {
+        t.splice(i, 2, "onepiece");
+        break;
+      }
+    }
+    let seen = false;
+    return t.filter((w) => {
+      if (GAME_WORDS[w] && !seen) {
+        seen = true;
+        gameFromQuery ??= GAME_WORDS[w];
+        return false;
+      }
+      return true;
+    });
+  };
+  const termsNoSet = dropGame(p.nameTerms);
+  const terms = setSlug ? dropGame(setTerms) : termsNoSet;
+
   return {
     terms,
+    termsNoSet,
     gameFromQuery,
     grade: p.grade ?? undefined,
     number: p.number ?? undefined,
@@ -263,7 +275,7 @@ function facetList(
 
 export async function search(p: SearchParams): Promise<SearchResult> {
   const parsed = await parseQuery(p.q ?? "");
-  const terms = parsed.terms;
+  let terms = parsed.terms;
 
   // Effective filters = explicit params, back-filled by what the query text
   // said. Explicit always wins; parser-derived filters surface as parsedChips
@@ -273,9 +285,11 @@ export async function search(p: SearchParams): Promise<SearchResult> {
   if (!eff.game && parsed.gameFromQuery) {
     eff.game = parsed.gameFromQuery;
   }
-  if (!eff.set && parsed.setSlug) {
+  const setChip = `Set: ${parsed.setLabel}`;
+  const setFromQuery = !eff.set && !!parsed.setSlug;
+  if (setFromQuery) {
     eff.set = parsed.setSlug;
-    parsedChips.push(`Set: ${parsed.setLabel}`);
+    parsedChips.push(setChip);
   }
   if (!eff.finish && parsed.finish) {
     eff.finish = parsed.finish;
@@ -288,8 +302,6 @@ export async function search(p: SearchParams): Promise<SearchResult> {
   }
   if (parsed.grade) parsedChips.push(parsed.grade);
 
-  const hasQuery = terms.length > 0;
-  const firstTerm = (terms.join(" ") || "").trim();
   const grade = parsed.grade ?? null;
   const from = fromClause(grade);
 
@@ -306,6 +318,24 @@ export async function search(p: SearchParams): Promise<SearchResult> {
   // name as a trigram close-match ("chorizard" -> Charizard results, bannered)
   let fuzzy = false;
   let { b: base, n: total } = await countWith(false);
+  // A set read from the words that holds no match was the name's words looking
+  // like a set ("Yamato (Alternate Art)" is no card of "Alternate Art Promos"):
+  // drop it, and its words count as name words again.
+  if (total === 0 && setFromQuery) {
+    eff.set = undefined;
+    terms = parsed.termsNoSet;
+    const attempt = await countWith(false);
+    if (attempt.n > 0) {
+      base = attempt.b;
+      total = attempt.n;
+      parsedChips.splice(parsedChips.indexOf(setChip), 1);
+    } else {
+      eff.set = parsed.setSlug;
+      terms = parsed.terms;
+    }
+  }
+  const hasQuery = terms.length > 0;
+  const firstTerm = (terms.join(" ") || "").trim();
   if (total === 0 && hasQuery) {
     const attempt = await countWith(true);
     if (attempt.n > 0) {

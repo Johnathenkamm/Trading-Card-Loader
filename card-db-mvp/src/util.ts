@@ -108,24 +108,39 @@ const SET_STOP = new Set(["the", "a", "an", "of", "and"]);
 
 export type SetName = { slug: string; name: string };
 
+/** Words that name a game. Alone they are no set, though a set name may start
+ *  with them ("One Piece Promotion Cards", "Pokemon GO"). */
+export const GAME_TERMS = new Set(["pokemon", "pokémon", "mtg", "magic", "gathering", "one", "piece", "onepiece", "optcg"]);
+
 /** Find a known set spoken inside query terms and consume its tokens.
  *  Accepts the full set name, the name + trailing "set" ("base set" -> "Base"),
  *  or any >= 2-token contiguous run of the name ("neon dynasty" -> "Kamigawa:
- *  Neon Dynasty"). The longest run wins; on a tie the later one, then the set
- *  it covers more of — "dominaria united" is "Dominaria United", not
- *  "Commander: Dominaria United". `at`/`len` place the run in `terms`.
- *  Shared by public search and the identify matcher. */
+ *  Neon Dynasty"); a run of game words only ("one piece") is none. A set
+ *  follows the card's name, so a whole set name that ends the query (game
+ *  words aside) wins: "monkey d luffy alternate art time battle" is The Time
+ *  of Battle, not "Starter Deck 8: Monkey.D.Luffy" — but a part of one ("…
+ *  eustass captain kid jewelry bonney") does not beat a longer run. Then the
+ *  longest run; on a tie the later one, then the set it covers more of —
+ *  "dominaria united" is "Dominaria United", not "Commander: Dominaria
+ *  United". `at`/`len` place the run in `terms`. Shared by public search and
+ *  the identify matcher. */
 export function matchSet(
   terms: string[],
   sets: SetName[]
 ): { slug: string; label: string; terms: string[]; at: number; len: number } | null {
   const tokensOf = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").split(/\s+/).filter(Boolean);
   let best: { slug: string; label: string; at: number; len: number; rest: number } | null = null;
-  // Same length: the run nearer the end wins (a set follows the card's name:
-  // "team rocket's houndoom destined rivals" is Destined Rivals, not the set
-  // "Team Rocket"), then the set the run covers more of.
+  let tail = terms.length;
+  while (tail > 0 && GAME_TERMS.has(terms[tail - 1])) tail--;
+  const last = (at: number, len: number, rest: number) => rest === 0 && at + len >= tail;
+  // Same length: the run nearer the end wins ("team rocket's houndoom
+  // destined rivals" is Destined Rivals, not the set "Team Rocket"), then
+  // the set the run covers more of.
   const better = (at: number, len: number, rest: number) =>
-    !best || len > best.len || (len === best.len && (at > best.at || (at === best.at && rest < best.rest)));
+    !best ||
+    (last(at, len, rest) !== last(best.at, best.len, best.rest)
+      ? last(at, len, rest)
+      : len > best.len || (len === best.len && (at > best.at || (at === best.at && rest < best.rest))));
   for (const s of sets) {
     const full = tokensOf(s.name);
     const short = full.filter((t) => !SET_STOP.has(t));
@@ -139,6 +154,7 @@ export function matchSet(
         }
       }
       for (const cand of candidates) {
+        if (cand.every((t) => GAME_TERMS.has(t))) continue;
         const rest = Math.max(0, key.length - cand.length); // set-name words the query didn't say
         for (let i = 0; i + cand.length <= terms.length; i++) {
           if (cand.every((t, j) => terms[i + j] === t)) {
