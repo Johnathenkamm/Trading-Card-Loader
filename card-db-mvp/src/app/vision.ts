@@ -231,7 +231,7 @@ type EmbedGameIndex = {
   scales: Float32Array;
   catalog: number; // cards with an image in this game (for coverage)
   unindexed: Set<string>; // base names of this game's cards with no vector (no image, or not built yet)
-  siblings: Map<string, number[]>; // siblingKey -> rows: one printed card sold as several products
+  byName: Map<string, number[]>; // nameKey -> rows: every product of a card name (reprints, promos, special foils)
 };
 type EmbedIndex = {
   key: string;
@@ -303,19 +303,17 @@ async function refreshEmbedIndex(key: string): Promise<EmbedIndex> {
       vecs.set(old.vecs);
       scales.set(old.scales);
     }
-    const g: EmbedGameIndex = { ids: old?.ids ?? [], meta: old?.meta ?? [], vecs, scales, catalog: old?.catalog ?? 0, unindexed: old?.unindexed ?? new Set(), siblings: old?.siblings ?? new Map() };
+    const g: EmbedGameIndex = { ids: old?.ids ?? [], meta: old?.meta ?? [], vecs, scales, catalog: old?.catalog ?? 0, unindexed: old?.unindexed ?? new Set(), byName: old?.byName ?? new Map() };
     adds.forEach((r, i) => {
       vecs.set(new Int8Array(r.vec.buffer, r.vec.byteOffset, r.vec.length), (n0 + i) * idx.dim);
       scales[n0 + i] = r.scale;
       g.ids.push(r.card_id);
       g.meta.push({ name: r.name, number: r.number, set_name: r.set_name });
       idx.pos.set(r.card_id, { game, row: n0 + i });
-      const sk = siblingKey(r.name, r.number);
-      if (sk) {
-        const rows = g.siblings.get(sk);
-        if (rows) rows.push(n0 + i);
-        else g.siblings.set(sk, [n0 + i]);
-      }
+      const nk = nameKey(r.name);
+      const rows = g.byName.get(nk);
+      if (rows) rows.push(n0 + i);
+      else g.byName.set(nk, [n0 + i]);
     });
     idx.games.set(game, g);
   }
@@ -357,26 +355,30 @@ function baseName(name: string): string {
   return name.toLowerCase().replace(/\s*[([][^)\]]*[)\]]/g, "").replace(/\s+/g, " ").trim();
 }
 
-// ---- one printed card, several products -----------------------------------
-// TCGplayer sells some cards as several products with the same name, number
-// and art: "Charmander" (Vivid Voltage, 30¢) and "Charmander (Reverse Cosmos
-// Holo)" (a promo pack, $28), a Surge Foil, a starter-deck reprint. A photo
-// can't show the foil, so the embedding's choice between them follows whichever
-// catalog picture happens to look more like the photo — it put the $28 promo
-// on top for a plain Charmander scan (Dec 2026 live test).
+// ---- one artwork, several products ----------------------------------------
+// TCGplayer sells some cards as several products with the same name and art:
+// "Charmander" (Vivid Voltage, 30¢) and "Charmander (Reverse Cosmos Holo)" (a
+// promo pack, $28) share the number 023/185; "Electabuzz" (BREAKpoint 42/122)
+// was reprinted as "Electabuzz (15)" and "(23)" in a Trainer Kit. A photo can't
+// show the foil, and the embedding barely sees a number, so its choice between
+// them follows whichever catalog picture happens to look more like the photo:
+// it put the $28 promo and the Trainer Kit on top for the client's plain cards
+// (Dec 2026 live tests).
 
-/** Name without its version tag + collector number ("charmander|23/185"); null when the card has no number.
- *  Some products repeat the number in the name: "Charmander - 023/185 (Reverse Cosmos Holo)". */
-function siblingKey(name: string, number: string | null): string | null {
-  if (!number) return null;
-  const n = (s: string) => s.toLowerCase().replace(/\s+/g, "").replace(/(^|\/|-)0+(?=\d)/g, "$1");
-  return `${baseName(name).replace(/\s+-\s+[a-z]*\d[\w/-]*$/i, "")}|${n(number)}`;
-}
+/** Card name without its version tag: "Charmander - 023/185 (Reverse Cosmos Holo)" → "charmander". */
+const nameKey = (name: string): string => baseName(name).replace(/\s+-\s+[a-z]*\d[\w/-]*$/i, "");
+/** Collector number for comparison: "023/185" and "23/185" are the same. */
+const normNumber = (n: string | null): string => (n ?? "").toLowerCase().replace(/\s+/g, "").replace(/(^|\/|-)0+(?=\d)/g, "$1");
 /** "(Reverse Cosmos Holo)", "(Jolly Roger Foil)", "[Surge Foil]": a special product of the card. */
 const hasVersionTag = (name: string): boolean => /[([]/.test(name);
 /** Catalog picture vs catalog picture at or above this: the same artwork (Cosmos Holo
  *  pairs median 0.95, the Charmander pair 0.977; One Piece alternate/parallel arts ~0.89). */
 const SAME_ART = 0.93;
+/** The same for a reprint under another number: stricter, because one Pokémon or land has
+ *  many artworks that look alike. Reprints of one artwork 0.98–1.0 (the Trainer Kit
+ *  Electabuzz 0.980, Surge Foils 0.997); different artworks of one name up to 0.959
+ *  (Full Art Zeraora V, Team Plasma Durant, basic Islands) — Dec 2026 prod test. */
+const SAME_ART_REPRINT = 0.97;
 /** The photo's similarity to two such twins within this: a tie the embedding can't break. */
 const TWIN_GAP = 0.03;
 
@@ -396,26 +398,28 @@ function rowCos(g: EmbedGameIndex, dim: number, a: number, b: number): number {
 
 /**
  * When the embedding picked a tagged product and the photo ties with a
- * same-art regular card, the regular card goes on top: the one the image hash
- * found if it is among them (it compared the photo's own pixels), else the
- * closest. A regular pick is never changed — on a tilted photo the hash is
- * noise, and moving "Impact Dial" to its identical Release Event printing cost
- * a right answer in testing. Null = keep the embedding's pick. The caller sends
- * the result to review with the tagged product as the first alternative.
+ * same-name, same-art regular card, the regular card goes on top: the one the
+ * image hash found if it is among them (it compared the photo's own pixels),
+ * else one with the same number, else the closest. A regular pick is never
+ * changed — on a tilted photo the hash is noise, and moving "Impact Dial" to its
+ * identical Release Event printing cost a right answer in testing. Null = keep
+ * the embedding's pick. The caller sends the result to review with the tagged
+ * product as the first alternative.
  */
 function regularTwin(idx: EmbedIndex, best: { game: string; row: number; sim: number }, q: Float32Array, hashCardId: number | null): { game: string; row: number; sim: number } | null {
   const g = idx.games.get(best.game)!;
   const m = g.meta[best.row];
   if (!hasVersionTag(m.name)) return null;
-  const sk = siblingKey(m.name, m.number);
-  const rows = sk ? g.siblings.get(sk) : undefined;
+  const rows = g.byName.get(nameKey(m.name));
   if (!rows || rows.length < 2) return null;
+  const num = normNumber(m.number);
+  const sameNumber = (r: number) => !!num && normNumber(g.meta[r].number) === num;
   const twins = rows
-    .filter((r) => r !== best.row && !hasVersionTag(g.meta[r].name) && rowCos(g, idx.dim, best.row, r) >= SAME_ART)
+    .filter((r) => r !== best.row && !hasVersionTag(g.meta[r].name) && rowCos(g, idx.dim, best.row, r) >= (sameNumber(r) ? SAME_ART : SAME_ART_REPRINT))
     .map((r) => ({ game: best.game, row: r, sim: rowSim(g, idx.dim, q, r) }))
     .filter((t) => best.sim - t.sim <= TWIN_GAP)
     .sort((a, b) => b.sim - a.sim);
-  return twins.find((t) => g.ids[t.row] === hashCardId) ?? twins[0] ?? null;
+  return twins.find((t) => g.ids[t.row] === hashCardId) ?? twins.find((t) => sameNumber(t.row)) ?? twins[0] ?? null;
 }
 
 class EmbedProvider implements VisionProvider {
@@ -510,7 +514,16 @@ class EmbedProvider implements VisionProvider {
           : null,
         coverage: catalog ? indexed / catalog : null,
         unindexed_version: unindexedVersion,
-        twin_of: twin && second ? idx.games.get(second.game)!.ids[second.row] : null,
+        // the tagged product the embedding picked, and how alike the two artworks are
+        twin_of:
+          twin && second
+            ? {
+                card_id: idx.games.get(second.game)!.ids[second.row],
+                art: +rowCos(idx.games.get(best.game)!, idx.dim, best.row, second.row).toFixed(3),
+                gap: +(second.sim - best.sim).toFixed(4),
+                same_number: normNumber(b.m.number) === normNumber(idx.games.get(second.game)!.meta[second.row].number),
+              }
+            : null,
         hash: hashed?.raw ?? null,
       },
     };
