@@ -8,8 +8,9 @@
 
 import { query, one, toPg } from "./pg.ts";
 import type { Card } from "./db.ts";
-import { parseInput } from "./app/identify.ts";
+import { parseInput, numberNamesSet } from "./app/identify.ts";
 import { numberSort, matchSet } from "./util.ts";
+import type { SetName } from "./util.ts";
 
 export type SearchParams = {
   q?: string;
@@ -99,6 +100,7 @@ type ParsedQuery = {
   number?: string;
   finish?: string;
   finishLabel?: string;
+  finishText?: string;
   setSlug?: string;
   setLabel?: string;
 };
@@ -108,8 +110,10 @@ type ParsedQuery = {
 async function parseQuery(raw: string): Promise<ParsedQuery> {
   if (!raw.trim()) return { terms: [] };
   // Full structured parse (grade, finish, condition, language, number, qty) —
-  // the same language the seller workspace's identify() speaks.
-  const p = parseInput(raw);
+  // the same language the seller workspace's identify() speaks. The sets keep
+  // a number that ends a set name ("modern horizons 3") out of the number.
+  const sets = (await query("SELECT slug, name FROM sets")) as SetName[];
+  const p = parseInput(raw, { sets });
   let terms = p.nameTerms;
 
   let gameFromQuery: string | undefined;
@@ -128,10 +132,11 @@ async function parseQuery(raw: string): Promise<ParsedQuery> {
     return true;
   });
 
+  // As in identify(): a set-prefixed number ("OP01-024") names its set, so
+  // name words that look like a set ("Monkey.D.Luffy") stay name words.
   let setSlug: string | undefined;
   let setLabel: string | undefined;
-  if (terms.length) {
-    const sets = (await query("SELECT slug, name FROM sets")) as Array<{ slug: string; name: string }>;
+  if (terms.length && !numberNamesSet(p.number)) {
     const m = matchSet(terms, sets);
     if (m) {
       setSlug = m.slug;
@@ -147,6 +152,7 @@ async function parseQuery(raw: string): Promise<ParsedQuery> {
     number: p.number ?? undefined,
     finish: p.finish ?? undefined,
     finishLabel: p.finishLabel ?? undefined,
+    finishText: p.finishText ?? undefined,
     setSlug,
     setLabel,
   };
@@ -154,7 +160,7 @@ async function parseQuery(raw: string): Promise<ParsedQuery> {
 
 type Built = { where: string; params: unknown[] };
 function buildWhere(
-  p: SearchParams & { number?: string },
+  p: SearchParams & { number?: string; finishText?: string },
   terms: string[],
   exclude: Set<string>,
   fuzzy = false
@@ -192,8 +198,13 @@ function buildWhere(
     params.push(p.rarity);
   }
   if (!exclude.has("finish") && p.finish) {
-    cond.push("EXISTS (SELECT 1 FROM card_variants vf WHERE vf.card_id=c.id AND vf.finish=?)");
+    const variant = "EXISTS (SELECT 1 FROM card_variants vf WHERE vf.card_id=c.id AND vf.finish=?)";
     params.push(p.finish);
+    // a finish typed in the query may be spelled in the card's name instead ("… (Foil Etched)")
+    if (p.finishText) {
+      cond.push(`(${variant} OR c.search_text LIKE ?)`);
+      params.push(`%${p.finishText}%`);
+    } else cond.push(variant);
   }
   if (!exclude.has("price") && p.min != null) {
     cond.push("hp.pc >= ?");
@@ -252,7 +263,7 @@ export async function search(p: SearchParams): Promise<SearchResult> {
   // Effective filters = explicit params, back-filled by what the query text
   // said. Explicit always wins; parser-derived filters surface as parsedChips
   // (not removable — the honest way to drop them is editing the query).
-  const eff: SearchParams & { number?: string } = { ...p };
+  const eff: SearchParams & { number?: string; finishText?: string } = { ...p };
   const parsedChips: string[] = [];
   if (!eff.game && parsed.gameFromQuery) {
     eff.game = parsed.gameFromQuery;
@@ -263,6 +274,7 @@ export async function search(p: SearchParams): Promise<SearchResult> {
   }
   if (!eff.finish && parsed.finish) {
     eff.finish = parsed.finish;
+    eff.finishText = parsed.finishText;
     parsedChips.push(parsed.finishLabel ?? parsed.finish);
   }
   if (parsed.number && numberSort(parsed.number) != null) {

@@ -12,12 +12,16 @@
 import { query, toPg, getVariants } from "../pg.ts";
 import type { Variant } from "../db.ts";
 import { levenshtein, numberSort, matchSet } from "../util.ts";
+import type { SetName } from "../util.ts";
 
 export type Parsed = {
   nameTerms: string[];
   number: string | null;
   finish: string | null;
   finishLabel: string | null;
+  /** The words the finish was read from ("etched"): the catalog spells some
+   *  printings in the card's name instead ("… (Foil Etched)", a Foil variant). */
+  finishText: string | null;
   condition: string | null;
   language: string | null;
   grade: string | null;
@@ -122,7 +126,18 @@ const LANG_RULES: Array<{ re: RegExp; code: string }> = [
 
 const STOP = new Set(["the", "a", "an", "of", "and", "card", "tcg"]);
 
-export function parseInput(raw: string): Parsed {
+/** Where in `s` the words of the set it names start (matchSet over its name terms). */
+function setWordStarts(s: string, sets: SetName[]): Set<number> {
+  const words = [...s.matchAll(/[a-z0-9]+/gi)].filter((w) => !STOP.has(w[0].toLowerCase()));
+  const m = matchSet(words.map((w) => w[0].toLowerCase()), sets);
+  return new Set(m ? words.slice(m.at, m.at + m.len).map((w) => w.index!) : []);
+}
+
+/** A set-prefixed collector number ("EB02-005", "OP11-117", "ST01-001") names its set already. */
+export const numberNamesSet = (n: string | null | undefined): boolean => !!n && /^[a-z]{1,4}\d{1,3}-\d{1,4}$/i.test(n);
+
+/** `sets` (every set's slug + name) lets a number that ends a set name stay part of it. */
+export function parseInput(raw: string, opts: { sets?: SetName[] } = {}): Parsed {
   let s = " " + raw.trim() + " ";
   const eat = (re: RegExp): RegExpMatchArray | null => {
     const m = s.match(re);
@@ -146,11 +161,13 @@ export function parseInput(raw: string): Parsed {
   // finish
   let finish: string | null = null;
   let finishLabel: string | null = null;
+  let finishText: string | null = null;
   for (const r of FINISH_RULES) {
     const m = s.match(r.re);
     if (m) {
       finish = r.finish;
       finishLabel = r.label;
+      finishText = m[0].trim().toLowerCase();
       s = s.replace(m[0], " ");
       break;
     }
@@ -178,17 +195,26 @@ export function parseInput(raw: string): Parsed {
     }
   }
 
-  // number: "#119", "020/189", "4/102", "SV049", One Piece "OP11-117" / "EB02-005" / "ST01-001", or a standalone integer
+  // number: "#119", "020/189", "4/102", One Piece "OP11-117" / "EB02-005" / "ST01-001",
+  // else a lone "SV049" or integer. A set name can end in a lone number too
+  // ("Modern Horizons 3", "Jumpstart 2022", "SV10: Destined Rivals"): given the
+  // sets, one inside the set the words spell stays a set word.
   let number: string | null = null;
-  const nm =
+  const take = (m: RegExpMatchArray): string => {
+    s = s.slice(0, m.index) + " " + s.slice(m.index! + m[0].length);
+    return m[1];
+  };
+  const explicit =
     s.match(/#\s*([a-z]{0,3}\d+[a-z]?(?:\/\d+)?)/i) ||
     s.match(/\b([a-z]{1,3}\d{1,2}-\d{3})\b/i) ||
-    s.match(/\b(\d{1,4}\/\d{1,4})\b/) ||
-    s.match(/\b([a-z]{1,3}\d{1,4})\b/i) ||
-    s.match(/\b(\d{1,4})\b/);
-  if (nm) {
-    number = nm[1];
-    s = s.replace(nm[0], " ");
+    s.match(/\b(\d{1,4}\/\d{1,4})\b/);
+  if (explicit) number = take(explicit);
+  else {
+    const inSet = opts.sets ? setWordStarts(s, opts.sets) : null;
+    const lone = [...s.matchAll(/\b([a-z]{1,3}\d{1,4})\b/gi), ...s.matchAll(/\b(\d{1,4})\b/g)].find(
+      (m) => !inSet?.has(m.index!)
+    );
+    if (lone) number = take(lone);
   }
 
   const nameTerms = s
@@ -197,7 +223,7 @@ export function parseInput(raw: string): Parsed {
     .split(/\s+/)
     .filter((t) => t && !STOP.has(t));
 
-  return { nameTerms, number, finish, finishLabel, condition, language, grade, quantity, raw: raw.trim() };
+  return { nameTerms, number, finish, finishLabel, finishText, condition, language, grade, quantity, raw: raw.trim() };
 }
 
 // ---- candidate scoring ----------------------------------------------------
@@ -413,7 +439,8 @@ export async function candidateFor(cardId: number, score: number): Promise<Candi
 }
 
 export async function identify(raw: string, opts: IdentifyOptions = {}): Promise<IdentifyResult> {
-  const parsed = parseInput(raw);
+  const sets = (await query("SELECT slug, name FROM sets")) as SetName[];
+  const parsed = parseInput(raw, { sets });
   const maxResults = Math.max(1, Math.min(50, Math.floor(opts.maxResults ?? 5)));
 
   // Set awareness: if the input speaks a set name ("charizard base set holo"),
@@ -422,10 +449,7 @@ export async function identify(raw: string, opts: IdentifyOptions = {}): Promise
   // A set-prefixed collector number ("EB02-005", "OP11-117", "ST01-001") names
   // its set already, so words that merely look like a set name ("Fake Straw
   // Hat Crew" vs the set "Starter Deck 1: Straw Hat Crew") are card-name words.
-  const numberNamesSet = !!parsed.number && /^[a-z]{1,4}\d{1,3}-\d{1,4}$/i.test(parsed.number);
-  const originalTerms = parsed.nameTerms;
-  if (parsed.nameTerms.length && !numberNamesSet) {
-    const sets = (await query("SELECT slug, name FROM sets")) as Array<{ slug: string; name: string }>;
+  if (parsed.nameTerms.length && !numberNamesSet(parsed.number)) {
     const m = matchSet(parsed.nameTerms, sets);
     if (m && m.terms.length) {
       // only consume when card-name terms remain — "base set" alone stays a name query
@@ -439,15 +463,18 @@ export async function identify(raw: string, opts: IdentifyOptions = {}): Promise
   // The set guess was wrong if no card in it carries the typed number, or none
   // shares a word with the typed name: the name's own words looked like a set
   // ("Monkey.D.Luffy (Event Pack Vol. 9)" is no card of "ST-08: Starter Deck 8
-  // Monkey.D.Luffy"; only a number fallback found anything there). Drop it.
+  // Monkey.D.Luffy"; only a number fallback found anything there). Drop it,
+  // and a number it took as a set word is the card's again.
   if (parsed.setSlug) {
     const hasNumber = !parsed.number || fetched.some((r) => (numberMatch(parsed.number, r.number) ?? 0) >= 0.8);
     const words = parsed.nameTerms.filter((t) => t.length >= 3);
     const named = !words.length || fetched.some((r) => tokenize(r.name).some((t) => words.some((w) => tokenMatches(w, t))));
     if (!hasNumber || !named) {
+      const plain = parseInput(raw);
       parsed.setSlug = undefined;
       parsed.setLabel = undefined;
-      parsed.nameTerms = originalTerms;
+      parsed.number = plain.number;
+      parsed.nameTerms = plain.nameTerms;
       fetched = await fetchRows(parsed);
     }
   }

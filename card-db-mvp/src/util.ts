@@ -106,17 +106,19 @@ export function numberSort(num: string | null | undefined): number | null {
  *  identify as "duskmourn house horror"), so a set name matches with or without them. */
 const SET_STOP = new Set(["the", "a", "an", "of", "and"]);
 
+export type SetName = { slug: string; name: string };
+
 /** Find a known set spoken inside query terms and consume its tokens.
  *  Accepts the full set name, the name + trailing "set" ("base set" -> "Base"),
  *  or any >= 2-token contiguous run of the name ("neon dynasty" -> "Kamigawa:
  *  Neon Dynasty"). The longest run wins; on a tie the later one, then the set
  *  it covers more of — "dominaria united" is "Dominaria United", not
- *  "Commander: Dominaria United".
+ *  "Commander: Dominaria United". `at`/`len` place the run in `terms`.
  *  Shared by public search and the identify matcher. */
 export function matchSet(
   terms: string[],
-  sets: Array<{ slug: string; name: string }>
-): { slug: string; label: string; terms: string[] } | null {
+  sets: SetName[]
+): { slug: string; label: string; terms: string[]; at: number; len: number } | null {
   const tokensOf = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").split(/\s+/).filter(Boolean);
   let best: { slug: string; label: string; at: number; len: number; rest: number } | null = null;
   // Same length: the run nearer the end wins (a set follows the card's name:
@@ -148,7 +150,7 @@ export function matchSet(
   }
   if (!best) return null;
   const rest = [...terms.slice(0, best.at), ...terms.slice(best.at + best.len)];
-  return { slug: best.slug, label: best.label, terms: rest };
+  return { slug: best.slug, label: best.label, terms: rest, at: best.at, len: best.len };
 }
 
 export async function sleep(ms: number): Promise<void> {
