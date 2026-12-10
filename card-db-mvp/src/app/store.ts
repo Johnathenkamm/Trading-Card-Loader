@@ -83,6 +83,12 @@ export async function ensureWorkspaceSchema(): Promise<void> {
   await query(`ALTER TABLE scan_items ADD COLUMN IF NOT EXISTS auto_card_id bigint`);
   // true on items created since auto_card_id exists, so older items don't dilute the rates
   await query(`ALTER TABLE scan_items ADD COLUMN IF NOT EXISTS auto_tracked boolean NOT NULL DEFAULT false`);
+  // The matcher's first pick for every item, auto-matched or not (card + printing).
+  // A seller changing either later is a wrong pick the console counts, including
+  // the ones that went to review. first_tracked marks items created since.
+  await query(`ALTER TABLE scan_items ADD COLUMN IF NOT EXISTS first_card_id bigint`);
+  await query(`ALTER TABLE scan_items ADD COLUMN IF NOT EXISTS first_variant_id bigint`);
+  await query(`ALTER TABLE scan_items ADD COLUMN IF NOT EXISTS first_tracked boolean NOT NULL DEFAULT false`);
   await query(`ALTER TABLE inventory ADD COLUMN IF NOT EXISTS grade text`);
   await query(`ALTER TABLE inventory ADD COLUMN IF NOT EXISTS cert text`);
   // batch kind (scan | graded | creator | pricing) + public share token for pricing batches
@@ -476,8 +482,9 @@ export async function addItemFromIdentify(
     `INSERT INTO scan_items(
       batch_id, seller_id, raw_input, image_url, back_image_url, matched_card_id, matched_variant_id,
       ai_confidence, alternatives, status, condition, language, quantity,
-      price_mode, price_pct, price_cents, prev_price_cents, created_at, grade, grader, cert, sku, auto_card_id, auto_tracked)
-     VALUES ($1,$18,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,$15,$16,$17,$19,$20,$21,$22,$23,true) RETURNING id`,
+      price_mode, price_pct, price_cents, prev_price_cents, created_at, grade, grader, cert, sku, auto_card_id, auto_tracked,
+      first_card_id, first_variant_id, first_tracked)
+     VALUES ($1,$18,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,$15,$16,$17,$19,$20,$21,$22,$23,true,$5,$6,true) RETURNING id`,
     [
       batchId,
       raw,

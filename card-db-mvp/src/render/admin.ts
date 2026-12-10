@@ -558,29 +558,42 @@ function missingNote(missing: number): string {
   return `<div class="sub" title="${esc(why)}">${missing.toLocaleString()} have no image</div>`;
 }
 
-/** Photo-matching accuracy panel: auto-matches sellers had to correct (false reads). */
+/** Photo-matching accuracy panel: picks sellers had to correct, auto-matched or in review. */
 function accuracyPanel(a: ScanAccuracy | undefined): string {
   if (!a) return "";
   const pct = (n: number, of: number) => (of ? `${Math.round((n / of) * 1000) / 10}%` : "—");
+  const KIND: Record<ScanAccuracy["recent"][number]["kind"], string> = {
+    auto: `<span class="pill bug">False read</span>`,
+    review: `<span class="pill review">Wrong card in review</span>`,
+    printing: `<span class="pill">Wrong printing</span>`,
+  };
   const rows = a.recent
     .map(
       (r) => `<tr>
         <td>${r.image_url ? `<a href="${esc(r.image_url)}" target="_blank" rel="noopener"><img src="${esc(r.image_url)}" alt="" style="width:40px;height:56px;object-fit:contain"></a>` : ""}</td>
-        <td>${esc(r.auto_label)}</td>
+        <td>${KIND[r.kind] ?? ""}</td>
+        <td>${esc(r.picked_label)}</td>
         <td>${r.now_label ? esc(r.now_label) : `<span class="sub">no card</span>`}</td>
         <td class="mono"><a href="/admin/users/${r.seller_id}">#${r.seller_id}</a> · batch ${r.batch_id}</td>
         <td class="sub">${ago(r.created_at)}</td>
       </tr>`
     )
     .join("");
+  // Review and printing numbers only cover photos uploaded since first-pick tracking began.
+  const since = a.tracked < a.photos
+    ? `<p class="hint">Wrong card in review and Wrong printing count the ${a.tracked.toLocaleString()} newest photo${a.tracked === 1 ? "" : "s"} only: older uploads didn't keep the matcher's first pick.</p>`
+    : "";
   return `<div class="ws-panel">
     <div class="ws-panel-head"><h2>Photo matching accuracy</h2><span class="eyebrow">uploaded photos · last ${a.days} days · matcher: ${esc((process.env.VISION_PROVIDER ?? "none").toLowerCase())}</span></div>
     <div class="stat-cards home-stats">
       <div class="stat"><div class="k">Photos</div><div class="v mono">${a.photos.toLocaleString()}</div></div>
       <div class="stat"><div class="k">Auto-matched</div><div class="v mono">${a.auto.toLocaleString()}</div><div class="s">${pct(a.auto, a.photos)} skipped review</div></div>
       <div class="stat${a.corrected ? " attn" : ""}"><div class="k">False reads</div><div class="v mono">${a.corrected.toLocaleString()}</div><div class="s">auto-matches a seller changed · ${pct(a.corrected, a.auto)}</div></div>
+      <div class="stat${a.reviewWrong ? " attn" : ""}"><div class="k">Wrong card in review</div><div class="v mono">${a.reviewWrong.toLocaleString()}</div><div class="s">top pick a seller changed · ${pct(a.reviewWrong, a.reviewed)} of ${a.reviewed.toLocaleString()} in review${a.noPick ? ` · ${a.noPick.toLocaleString()} with no pick` : ""}</div></div>
+      <div class="stat${a.printingWrong ? " attn" : ""}"><div class="k">Wrong printing</div><div class="v mono">${a.printingWrong.toLocaleString()}</div><div class="s">right card, seller changed the finish · ${pct(a.printingWrong, a.tracked)}</div></div>
     </div>
-    ${rows ? `<div class="tablewrap"><table class="inv-table"><thead><tr><th>Photo</th><th>Matcher picked</th><th>Seller changed it to</th><th>Where</th><th>When</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p class="hint">No auto-match has been corrected${a.auto ? "" : " (none counted yet: photos uploaded from now on are tracked)"}.</p>`}
+    ${since}
+    ${rows ? `<div class="tablewrap"><table class="inv-table"><thead><tr><th>Photo</th><th>What</th><th>Matcher picked</th><th>Seller changed it to</th><th>Where</th><th>When</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p class="hint">No pick has been corrected yet${a.tracked ? "" : " (photos uploaded from now on keep the matcher's first pick, so wrong picks in review are counted too)"}.</p>`}
   </div>`;
 }
 

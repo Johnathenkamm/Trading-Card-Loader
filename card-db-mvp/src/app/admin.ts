@@ -461,37 +461,80 @@ export function userBatches(sellerId: number, limit = 8): Promise<Array<{ id: nu
 // A false read: the matcher auto-matched a photo (scan_items.auto_card_id) and
 // the seller later pointed the item at another card. Counted over uploaded
 // photos only; items created before tracking started (auto_tracked) don't count.
+//
+// Wrong picks in review: every item also keeps the matcher's first pick
+// (first_card_id / first_variant_id, since first_tracked). The seller choosing
+// another card means the top pick was wrong even though nothing auto-matched;
+// keeping the card but changing its printing (Normal → Reverse Holo) means the
+// price was wrong. A card deleted from the catalog (match nulled) isn't counted.
 
 export type ScanAccuracy = {
   days: number;
   photos: number;
   auto: number;
   corrected: number;
-  recent: Array<{ item_id: number; batch_id: number; seller_id: number; image_url: string | null; created_at: string; auto_label: string; now_label: string | null }>;
+  /** items with first-pick tracking (a subset of photos, newer ones only) */
+  tracked: number;
+  /** tracked items that went to review with a pick */
+  reviewed: number;
+  /** ...whose card the seller then changed */
+  reviewWrong: number;
+  /** tracked items where the matcher found no card at all */
+  noPick: number;
+  /** tracked items where the seller kept the card but changed its printing */
+  printingWrong: number;
+  recent: Array<{
+    item_id: number; batch_id: number; seller_id: number; image_url: string | null; created_at: string;
+    kind: "auto" | "review" | "printing"; picked_label: string; now_label: string | null;
+  }>;
 };
 
 export async function scanAccuracy(days = 30): Promise<ScanAccuracy> {
-  const totals = await one<{ photos: number; auto: number; corrected: number }>(
+  const totals = await one<Omit<ScanAccuracy, "days" | "recent">>(
     `SELECT COUNT(*)::int AS photos,
             COUNT(*) FILTER (WHERE i.auto_card_id IS NOT NULL)::int AS auto,
-            COUNT(*) FILTER (WHERE i.auto_card_id IS NOT NULL AND i.matched_card_id IS DISTINCT FROM i.auto_card_id)::int AS corrected
+            COUNT(*) FILTER (WHERE i.auto_card_id IS NOT NULL AND i.matched_card_id IS DISTINCT FROM i.auto_card_id)::int AS corrected,
+            COUNT(*) FILTER (WHERE i.first_tracked)::int AS tracked,
+            COUNT(*) FILTER (WHERE i.first_tracked AND i.first_card_id IS NOT NULL AND i.auto_card_id IS NULL)::int AS reviewed,
+            COUNT(*) FILTER (WHERE i.first_tracked AND i.first_card_id IS NOT NULL AND i.auto_card_id IS NULL
+                              AND i.matched_card_id IS NOT NULL AND i.matched_card_id <> i.first_card_id)::int AS "reviewWrong",
+            COUNT(*) FILTER (WHERE i.first_tracked AND i.first_card_id IS NULL)::int AS "noPick",
+            COUNT(*) FILTER (WHERE i.first_tracked AND i.matched_card_id = i.first_card_id AND fv.finish IS DISTINCT FROM nv.finish
+                              AND fv.id IS NOT NULL AND nv.id IS NOT NULL)::int AS "printingWrong"
      FROM scan_items i JOIN scan_batches b ON b.id = i.batch_id
+     LEFT JOIN card_variants fv ON fv.id = i.first_variant_id
+     LEFT JOIN card_variants nv ON nv.id = i.matched_variant_id
      WHERE b.source = 'upload' AND i.auto_tracked AND i.created_at > now() - make_interval(days => $1)`,
     [days]
   );
   const label = (card: string, set: string) => `${card}.name || COALESCE(' #' || ${card}.number, '') || ' · ' || ${set}.name`;
   const recent = await query<ScanAccuracy["recent"][number]>(
     `SELECT i.id::int AS item_id, i.batch_id::int AS batch_id, i.seller_id::int AS seller_id, i.image_url, i.created_at,
-            ${label("a", "aset")} AS auto_label, ${label("n", "ns")} AS now_label
+            CASE WHEN i.matched_card_id IS DISTINCT FROM COALESCE(i.auto_card_id, i.first_card_id)
+                 THEN (CASE WHEN i.auto_card_id IS NOT NULL THEN 'auto' ELSE 'review' END) ELSE 'printing' END AS kind,
+            ${label("p", "ps")} || CASE WHEN i.matched_card_id = p.id THEN ' · ' || COALESCE(fv.finish_label, fv.finish, '') ELSE '' END AS picked_label,
+            ${label("n", "ns")} || CASE WHEN i.matched_card_id = p.id THEN ' · ' || COALESCE(nv.finish_label, nv.finish, '') ELSE '' END AS now_label
      FROM scan_items i JOIN scan_batches b ON b.id = i.batch_id
-     JOIN cards a ON a.id = i.auto_card_id JOIN sets aset ON aset.id = a.set_id
+     JOIN cards p ON p.id = COALESCE(i.auto_card_id, i.first_card_id) JOIN sets ps ON ps.id = p.set_id
      LEFT JOIN cards n ON n.id = i.matched_card_id LEFT JOIN sets ns ON ns.id = n.set_id
-     WHERE b.source = 'upload' AND i.auto_tracked AND i.matched_card_id IS DISTINCT FROM i.auto_card_id
-       AND i.created_at > now() - make_interval(days => $1)
-     ORDER BY i.id DESC LIMIT 10`,
+     LEFT JOIN card_variants fv ON fv.id = i.first_variant_id
+     LEFT JOIN card_variants nv ON nv.id = i.matched_variant_id
+     WHERE b.source = 'upload' AND i.auto_tracked AND i.created_at > now() - make_interval(days => $1)
+       AND (
+         (i.auto_card_id IS NOT NULL AND i.matched_card_id IS DISTINCT FROM i.auto_card_id)
+         OR (i.first_tracked AND i.auto_card_id IS NULL AND i.matched_card_id IS NOT NULL AND i.matched_card_id <> i.first_card_id)
+         OR (i.first_tracked AND i.matched_card_id = i.first_card_id AND fv.id IS NOT NULL AND nv.id IS NOT NULL AND fv.finish IS DISTINCT FROM nv.finish)
+       )
+     ORDER BY i.id DESC LIMIT 15`,
     [days]
   );
-  return { days, photos: totals?.photos ?? 0, auto: totals?.auto ?? 0, corrected: totals?.corrected ?? 0, recent };
+  const t = totals;
+  return {
+    days,
+    photos: t?.photos ?? 0, auto: t?.auto ?? 0, corrected: t?.corrected ?? 0,
+    tracked: t?.tracked ?? 0, reviewed: t?.reviewed ?? 0, reviewWrong: t?.reviewWrong ?? 0, noPick: t?.noPick ?? 0, printingWrong: t?.printingWrong ?? 0,
+    recent,
+  };
 }
 
 // ---- cookies --------------------------------------------------------------
