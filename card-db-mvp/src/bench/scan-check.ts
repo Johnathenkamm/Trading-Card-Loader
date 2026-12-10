@@ -10,6 +10,9 @@
 //     --games=pokemon,mtg       games to sample (default: every game)
 //     --conditions=phone,tilt   synthetic conditions (default: clean,phone,tilt,glare)
 //     --any-game                also run each photo with Database = "Any game"
+//     --twins                   only cards sold as several products with the same name and
+//                               number (a Cosmos Holo promo, a reprint); tallied as the
+//                               regular card vs the tagged product
 //
 // Only cards the active matcher has indexed are sampled (card_embeddings for
 // VISION_PROVIDER=embed, card_image_hashes otherwise): a card it has no picture
@@ -27,19 +30,29 @@ const minId = Number(arg("min-id") ?? 0);
 const games = arg("games")?.split(",").filter(Boolean);
 const conditions = (arg("conditions") ?? "clean,phone,tilt,glare").split(",").filter(Boolean);
 const anyGame = process.argv.includes("--any-game");
+const twinsOnly = process.argv.includes("--twins");
 const embed = (process.env.VISION_PROVIDER ?? "").toLowerCase() === "embed";
 const indexTable = embed ? "card_embeddings" : "card_image_hashes";
 
+// card name without "(Reverse Cosmos Holo)" / "[Surge Foil]" (vision.ts baseName)
+const BASE_NAME = `lower(regexp_replace(regexp_replace(c.name, '\\s*\\([^)]*\\)', '', 'g'), '\\s*\\[[^]]*\\]', '', 'g'))`;
 type Card = { id: number; name: string; number: string | null; set_name: string; game: string; image: string };
 const cards = (await query(
-  `SELECT id, name, number, set_name, game, image FROM (
+  `WITH twin AS (
+     SELECT c.id FROM cards c JOIN sets s ON s.id=c.set_id
+     WHERE $5::boolean AND c.number IS NOT NULL
+       AND (s.game_id, c.number, ${BASE_NAME}) IN (
+         SELECT s.game_id, c.number, ${BASE_NAME} FROM cards c JOIN sets s ON s.id=c.set_id
+         WHERE c.number IS NOT NULL GROUP BY 1, 2, 3 HAVING count(*) > 1))
+   SELECT id, name, number, set_name, game, image FROM (
      SELECT c.id::int id, c.name, c.number, s.name set_name, g.slug game, COALESCE(c.image_large, c.image_small) image,
             row_number() OVER (PARTITION BY g.slug ORDER BY md5(c.id::text)) rn
      FROM cards c JOIN sets s ON s.id=c.set_id JOIN games g ON g.id=s.game_id
      WHERE EXISTS (SELECT 1 FROM ${indexTable} x WHERE x.card_id=c.id)
        AND c.id >= $1 AND ($2::boolean = false OR c.number IS NULL) AND ($3::text[] IS NULL OR g.slug = ANY($3::text[]))
+       AND ($5::boolean = false OR c.id IN (SELECT id FROM twin))
    ) t WHERE rn <= $4 ORDER BY game, id`,
-  [minId, numberless, games ?? null, perGame]
+  [minId, numberless, games ?? null, perGame, twinsOnly]
 )) as Card[];
 console.log(`${cards.length} cards (${embed ? "embed" : "hash"} matcher), conditions ${conditions.join(", ")}${anyGame ? ", with and without the game chosen" : ""}`);
 
@@ -66,7 +79,8 @@ for (const card of cards) {
     }
     for (const game of anyGame ? [card.game, ""] : [card.game]) {
       const r = await visionIdentify({ data: photo.jpeg, filename: "IMG_1234.jpg", contentType: "image/jpeg" }, { game: game || undefined, language: "EN" });
-      const k = `${card.game}${game ? "" : " (any game)"} / ${cond}`;
+      const kind = twinsOnly ? (/[([]/.test(card.name) ? " tagged" : " regular") : "";
+      const k = `${card.game}${kind}${game ? "" : " (any game)"} / ${cond}`;
       const t = tally.get(k) ?? { n: 0, right: 0, auto: 0, autoWrong: 0 };
       const best = r.result.best;
       const ok = best?.card_id === card.id;

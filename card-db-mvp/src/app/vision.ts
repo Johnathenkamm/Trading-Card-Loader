@@ -231,6 +231,7 @@ type EmbedGameIndex = {
   scales: Float32Array;
   catalog: number; // cards with an image in this game (for coverage)
   unindexed: Set<string>; // base names of this game's cards with no vector (no image, or not built yet)
+  siblings: Map<string, number[]>; // siblingKey -> rows: one printed card sold as several products
 };
 type EmbedIndex = {
   key: string;
@@ -302,13 +303,19 @@ async function refreshEmbedIndex(key: string): Promise<EmbedIndex> {
       vecs.set(old.vecs);
       scales.set(old.scales);
     }
-    const g: EmbedGameIndex = { ids: old?.ids ?? [], meta: old?.meta ?? [], vecs, scales, catalog: old?.catalog ?? 0, unindexed: old?.unindexed ?? new Set() };
+    const g: EmbedGameIndex = { ids: old?.ids ?? [], meta: old?.meta ?? [], vecs, scales, catalog: old?.catalog ?? 0, unindexed: old?.unindexed ?? new Set(), siblings: old?.siblings ?? new Map() };
     adds.forEach((r, i) => {
       vecs.set(new Int8Array(r.vec.buffer, r.vec.byteOffset, r.vec.length), (n0 + i) * idx.dim);
       scales[n0 + i] = r.scale;
       g.ids.push(r.card_id);
       g.meta.push({ name: r.name, number: r.number, set_name: r.set_name });
       idx.pos.set(r.card_id, { game, row: n0 + i });
+      const sk = siblingKey(r.name, r.number);
+      if (sk) {
+        const rows = g.siblings.get(sk);
+        if (rows) rows.push(n0 + i);
+        else g.siblings.set(sk, [n0 + i]);
+      }
     });
     idx.games.set(game, g);
   }
@@ -348,6 +355,67 @@ async function refreshEmbedIndex(key: string): Promise<EmbedIndex> {
 /** "Zarude V (Full Art)" and "Zarude V" are versions of one card name. */
 function baseName(name: string): string {
   return name.toLowerCase().replace(/\s*[([][^)\]]*[)\]]/g, "").replace(/\s+/g, " ").trim();
+}
+
+// ---- one printed card, several products -----------------------------------
+// TCGplayer sells some cards as several products with the same name, number
+// and art: "Charmander" (Vivid Voltage, 30¢) and "Charmander (Reverse Cosmos
+// Holo)" (a promo pack, $28), a Surge Foil, a starter-deck reprint. A photo
+// can't show the foil, so the embedding's choice between them follows whichever
+// catalog picture happens to look more like the photo — it put the $28 promo
+// on top for a plain Charmander scan (Dec 2026 live test).
+
+/** Name without its version tag + collector number ("charmander|23/185"); null when the card has no number.
+ *  Some products repeat the number in the name: "Charmander - 023/185 (Reverse Cosmos Holo)". */
+function siblingKey(name: string, number: string | null): string | null {
+  if (!number) return null;
+  const n = (s: string) => s.toLowerCase().replace(/\s+/g, "").replace(/(^|\/|-)0+(?=\d)/g, "$1");
+  return `${baseName(name).replace(/\s+-\s+[a-z]*\d[\w/-]*$/i, "")}|${n(number)}`;
+}
+/** "(Reverse Cosmos Holo)", "(Jolly Roger Foil)", "[Surge Foil]": a special product of the card. */
+const hasVersionTag = (name: string): boolean => /[([]/.test(name);
+/** Catalog picture vs catalog picture at or above this: the same artwork (Cosmos Holo
+ *  pairs median 0.95, the Charmander pair 0.977; One Piece alternate/parallel arts ~0.89). */
+const SAME_ART = 0.93;
+/** The photo's similarity to two such twins within this: a tie the embedding can't break. */
+const TWIN_GAP = 0.03;
+
+function rowSim(g: EmbedGameIndex, dim: number, q: Float32Array, r: number): number {
+  let dot = 0;
+  const o = r * dim;
+  for (let i = 0; i < dim; i++) dot += q[i] * g.vecs[o + i];
+  return dot / g.scales[r];
+}
+function rowCos(g: EmbedGameIndex, dim: number, a: number, b: number): number {
+  let dot = 0;
+  const oa = a * dim;
+  const ob = b * dim;
+  for (let i = 0; i < dim; i++) dot += g.vecs[oa + i] * g.vecs[ob + i];
+  return dot / (g.scales[a] * g.scales[b]);
+}
+
+/**
+ * When the embedding picked a tagged product and the photo ties with a
+ * same-art regular card, the regular card goes on top: the one the image hash
+ * found if it is among them (it compared the photo's own pixels), else the
+ * closest. A regular pick is never changed — on a tilted photo the hash is
+ * noise, and moving "Impact Dial" to its identical Release Event printing cost
+ * a right answer in testing. Null = keep the embedding's pick. The caller sends
+ * the result to review with the tagged product as the first alternative.
+ */
+function regularTwin(idx: EmbedIndex, best: { game: string; row: number; sim: number }, q: Float32Array, hashCardId: number | null): { game: string; row: number; sim: number } | null {
+  const g = idx.games.get(best.game)!;
+  const m = g.meta[best.row];
+  if (!hasVersionTag(m.name)) return null;
+  const sk = siblingKey(m.name, m.number);
+  const rows = sk ? g.siblings.get(sk) : undefined;
+  if (!rows || rows.length < 2) return null;
+  const twins = rows
+    .filter((r) => r !== best.row && !hasVersionTag(g.meta[r].name) && rowCos(g, idx.dim, best.row, r) >= SAME_ART)
+    .map((r) => ({ game: best.game, row: r, sim: rowSim(g, idx.dim, q, r) }))
+    .filter((t) => best.sim - t.sim <= TWIN_GAP)
+    .sort((a, b) => b.sim - a.sim);
+  return twins.find((t) => g.ids[t.row] === hashCardId) ?? twins[0] ?? null;
 }
 
 class EmbedProvider implements VisionProvider {
@@ -409,6 +477,15 @@ class EmbedProvider implements VisionProvider {
     if (confidence == null) return hashed;
     if (catalog > 0 && indexed / catalog < 0.95) confidence = Math.min(confidence, 0.85); // still building
 
+    // Same card sold as several products (regularTwin): never auto-match the
+    // embedding's coin toss; put the regular card on top, the other one next.
+    const twin = regularTwin(idx, best, q, (hashed?.raw as { card_id?: number } | undefined)?.card_id ?? null);
+    if (twin) {
+      second = best;
+      best = twin;
+      confidence = Math.min(confidence, 0.85);
+    }
+
     const at = (h: { game: string; row: number }) => ({ id: idx.games.get(h.game)!.ids[h.row], m: idx.games.get(h.game)!.meta[h.row] });
     const b = at(best);
     const unindexedVersion = idx.games.get(best.game)!.unindexed.has(baseName(b.m.name));
@@ -433,6 +510,7 @@ class EmbedProvider implements VisionProvider {
           : null,
         coverage: catalog ? indexed / catalog : null,
         unindexed_version: unindexedVersion,
+        twin_of: twin && second ? idx.games.get(second.game)!.ids[second.row] : null,
         hash: hashed?.raw ?? null,
       },
     };

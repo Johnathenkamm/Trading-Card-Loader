@@ -24,8 +24,11 @@ for (const id of ids) {
   const r = await visionIdentify({ data: fs.readFileSync(path.join(dir, "photos", `${id}.jpg`)), filename: "image39665.jpg", contentType: "image/jpeg" }, game ? { game } : {});
   ms += Date.now() - t0;
   const b = r.result.best;
-  const [row] = b ? ((await query(`SELECT c.name, c.number, g.slug FROM cards c JOIN sets s ON s.id=c.set_id JOIN games g ON g.id=s.game_id WHERE c.id=$1`, [b.card_id])) as any[]) : [];
-  const ok = !!row && row.slug === "pokemon" && norm(row.name).startsWith(norm(t[0])) && norm(row.number) === norm(t[1]);
+  const [row] = b ? ((await query(`SELECT c.name, c.number, s.name AS set_name, g.slug FROM cards c JOIN sets s ON s.id=c.set_id JOIN games g ON g.id=s.game_id WHERE c.id=$1`, [b.card_id])) as any[]) : [];
+  // The exact product: same name (not "Charmander (Reverse Cosmos Holo)" for
+  // "Charmander"), number and set ("Vivid Voltage" locally, "SWSH04: Vivid Voltage" on TCGplayer).
+  const sameSet = !!row && (norm(row.set_name) === norm(t[2]) || norm(t[2]).endsWith(norm(row.set_name)) || norm(row.set_name).endsWith(norm(t[2])));
+  const ok = !!row && row.slug === "pokemon" && norm(row.name) === norm(t[0]) && norm(row.number) === norm(t[1]) && sameSet;
   const m = String((r.vision?.raw as any)?.method ?? r.vision?.provider ?? r.source);
   methods[m] = (methods[m] ?? 0) + 1;
   if (ok) right++;
