@@ -379,6 +379,39 @@ async function pickVariant(cardId: number, finish: string | null, language: stri
   return vs.find((v) => v.is_default) === undefined ? vs[0] : vs.find((v) => v.is_default)!;
 }
 
+function rowCandidate(r: Row, v: Variant, language: string | null, score: number): Candidate {
+  return {
+    card_id: r.id,
+    variant_id: v.id,
+    name: r.name,
+    number: r.number,
+    rarity: r.rarity,
+    set_name: r.set_name,
+    set_slug: r.set_slug,
+    game_name: r.game_name,
+    game_slug: r.game_slug,
+    image: r.image_small || r.image_large,
+    finish: v.finish,
+    finish_label: v.finish_label,
+    language: language || v.language,
+    score,
+  };
+}
+
+/** One catalog card by id, at its default printing: for a photo recognizer that
+ *  named the exact card, so nothing depends on finding it again by its text. */
+export async function candidateFor(cardId: number, score: number): Promise<Candidate | null> {
+  const [r] = await query<Row>(
+    toPg(`SELECT c.id, c.name, c.number, c.rarity, c.image_small, c.image_large,
+        s.name AS set_name, s.slug AS set_slug, g.name AS game_name, g.slug AS game_slug
+      FROM cards c JOIN sets s ON s.id=c.set_id JOIN games g ON g.id=s.game_id WHERE c.id = ?`),
+    [cardId]
+  );
+  if (!r) return null;
+  const v = await pickVariant(r.id, null, null);
+  return v ? rowCandidate(r, v, null, score) : null;
+}
+
 export async function identify(raw: string, opts: IdentifyOptions = {}): Promise<IdentifyResult> {
   const parsed = parseInput(raw);
   const maxResults = Math.max(1, Math.min(50, Math.floor(opts.maxResults ?? 5)));
@@ -403,10 +436,15 @@ export async function identify(raw: string, opts: IdentifyOptions = {}): Promise
   }
 
   let fetched = await fetchRows(parsed);
-  // The set guess was wrong if no card in it carries the typed number: drop it.
-  if (parsed.setSlug && parsed.number) {
-    const hasNumber = fetched.some((r) => (numberMatch(parsed.number, r.number) ?? 0) >= 0.8);
-    if (!hasNumber) {
+  // The set guess was wrong if no card in it carries the typed number, or none
+  // shares a word with the typed name: the name's own words looked like a set
+  // ("Monkey.D.Luffy (Event Pack Vol. 9)" is no card of "ST-08: Starter Deck 8
+  // Monkey.D.Luffy"; only a number fallback found anything there). Drop it.
+  if (parsed.setSlug) {
+    const hasNumber = !parsed.number || fetched.some((r) => (numberMatch(parsed.number, r.number) ?? 0) >= 0.8);
+    const words = parsed.nameTerms.filter((t) => t.length >= 3);
+    const named = !words.length || fetched.some((r) => tokenize(r.name).some((t) => words.some((w) => tokenMatches(w, t))));
+    if (!hasNumber || !named) {
       parsed.setSlug = undefined;
       parsed.setLabel = undefined;
       parsed.nameTerms = originalTerms;
@@ -453,23 +491,7 @@ export async function identify(raw: string, opts: IdentifyOptions = {}): Promise
 
   const toCandidate = async (r: Row, score: number): Promise<Candidate | null> => {
     const v = await pickVariant(r.id, parsed.finish, parsed.language);
-    if (!v) return null;
-    return {
-      card_id: r.id,
-      variant_id: v.id,
-      name: r.name,
-      number: r.number,
-      rarity: r.rarity,
-      set_name: r.set_name,
-      set_slug: r.set_slug,
-      game_name: r.game_name,
-      game_slug: r.game_slug,
-      image: r.image_small || r.image_large,
-      finish: v.finish,
-      finish_label: v.finish_label,
-      language: parsed.language || v.language,
-      score,
-    };
+    return v ? rowCandidate(r, v, parsed.language, score) : null;
   };
 
   const cands = (await Promise.all(scored.map((s) => toCandidate(s.row, s.score)))).filter(

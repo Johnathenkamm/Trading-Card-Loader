@@ -102,30 +102,46 @@ export function numberSort(num: string | null | undefined): number | null {
   return m ? parseInt(m[0], 10) : null;
 }
 
+/** Small words a query may have dropped ("Duskmourn: House of Horror" reaches
+ *  identify as "duskmourn house horror"), so a set name matches with or without them. */
+const SET_STOP = new Set(["the", "a", "an", "of", "and"]);
+
 /** Find a known set spoken inside query terms and consume its tokens.
  *  Accepts the full set name, the name + trailing "set" ("base set" -> "Base"),
  *  or any >= 2-token contiguous run of the name ("neon dynasty" -> "Kamigawa:
- *  Neon Dynasty"). Shared by public search and the identify matcher. */
+ *  Neon Dynasty"). The longest run wins; on a tie the later one, then the set
+ *  it covers more of — "dominaria united" is "Dominaria United", not
+ *  "Commander: Dominaria United".
+ *  Shared by public search and the identify matcher. */
 export function matchSet(
   terms: string[],
   sets: Array<{ slug: string; name: string }>
 ): { slug: string; label: string; terms: string[] } | null {
   const tokensOf = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").split(/\s+/).filter(Boolean);
-  let best: { slug: string; label: string; at: number; len: number } | null = null;
+  let best: { slug: string; label: string; at: number; len: number; rest: number } | null = null;
+  // Same length: the run nearer the end wins (a set follows the card's name:
+  // "team rocket's houndoom destined rivals" is Destined Rivals, not the set
+  // "Team Rocket"), then the set the run covers more of.
+  const better = (at: number, len: number, rest: number) =>
+    !best || len > best.len || (len === best.len && (at > best.at || (at === best.at && rest < best.rest)));
   for (const s of sets) {
-    const key = tokensOf(s.name);
-    const candidates: string[][] = [key];
-    if (key[key.length - 1] !== "set") candidates.push([...key, "set"]);
-    for (let start = 0; start < key.length; start++) {
-      for (let end = key.length; end - start >= 2; end--) {
-        if (start === 0 && end === key.length) continue; // already covered
-        candidates.push(key.slice(start, end));
+    const full = tokensOf(s.name);
+    const short = full.filter((t) => !SET_STOP.has(t));
+    for (const key of short.length >= 2 && short.length < full.length ? [full, short] : [full]) {
+      const candidates: string[][] = [key];
+      if (key[key.length - 1] !== "set") candidates.push([...key, "set"]);
+      for (let start = 0; start < key.length; start++) {
+        for (let end = key.length; end - start >= 2; end--) {
+          if (start === 0 && end === key.length) continue; // already covered
+          candidates.push(key.slice(start, end));
+        }
       }
-    }
-    for (const cand of candidates) {
-      for (let i = 0; i + cand.length <= terms.length; i++) {
-        if (cand.every((t, j) => terms[i + j] === t)) {
-          if (!best || cand.length > best.len) best = { slug: s.slug, label: s.name, at: i, len: cand.length };
+      for (const cand of candidates) {
+        const rest = Math.max(0, key.length - cand.length); // set-name words the query didn't say
+        for (let i = 0; i + cand.length <= terms.length; i++) {
+          if (cand.every((t, j) => terms[i + j] === t)) {
+            if (better(i, cand.length, rest)) best = { slug: s.slug, label: s.name, at: i, len: cand.length, rest };
+          }
         }
       }
     }

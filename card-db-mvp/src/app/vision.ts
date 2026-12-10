@@ -19,7 +19,7 @@
 // (review queue, pricing, listing) is unchanged. Selecting a provider is
 // env-only; see .env.example (VISION_*).
 
-import { identify, AUTO_THRESHOLD, type IdentifyResult, type IdentifyOptions } from "./identify.ts";
+import { identify, candidateFor, AUTO_THRESHOLD, type IdentifyResult, type IdentifyOptions } from "./identify.ts";
 import { hintFromFilename } from "../upload.ts";
 import { query } from "../pg.ts";
 import { hashPhoto, hashDistance, fromHex, type ImageHashes, type PhotoHashes } from "../imagehash.ts";
@@ -679,6 +679,27 @@ export async function visionIdentify(
   const visionHint = vision ? (vision.hintText || (vision.labels ? labelsToHint(vision.labels) : "")) : "";
   if (visionHint && visionHint.trim()) {
     let result = await identify(visionHint, opts);
+    const raw = vision?.raw as { card_id?: number; distance?: number; runner_up?: { card_id: number; distance: number; hint?: string } | null } | undefined;
+    const pinned = raw?.card_id;
+    // The recognizer named an exact card but the text lookup of its hint didn't
+    // find it — "Unsettling Twins 38 Duskmourn: House of Horror" once read as the
+    // Commander set and returned its #38. Take the card by id, sent to review.
+    if (
+      vision?.confidence != null &&
+      pinned != null &&
+      result.best?.card_id !== pinned &&
+      !result.alternatives.some((a) => a.card_id === pinned)
+    ) {
+      const direct = await candidateFor(pinned, Math.min(0.85, vision.confidence));
+      if (direct)
+        result = {
+          ...result,
+          best: direct,
+          alternatives: result.best ? [result.best, ...result.alternatives] : result.alternatives,
+          confidence: direct.score,
+          status: "needs_review",
+        };
+    }
     // The photo is the evidence; the hint lookup only finds that card in the
     // catalog. When the hint IS a catalog card's own name (hash matcher) the
     // lookup always scores ~0.99, so the photo's confidence has to cap the
@@ -687,8 +708,6 @@ export async function visionIdentify(
     if (result.best && vision?.confidence != null) {
       // Pin to the exact card the recognizer picked when it named one (same
       // name in another set would otherwise win the text lookup).
-      const raw = vision.raw as { card_id?: number; distance?: number; runner_up?: { card_id: number; distance: number; hint?: string } | null } | undefined;
-      const pinned = raw?.card_id;
       let { best, alternatives } = result;
       let c = Math.min(result.confidence, Math.min(0.99, vision.confidence));
       if (pinned != null && best.card_id !== pinned) {
@@ -703,9 +722,9 @@ export async function visionIdentify(
       // A near-tie (identical-art reprint: Base vs Shadowless, a Prize Pack
       // stamp) goes to review; offer the runner-up as a one-click alternative.
       const ru = raw?.runner_up;
-      if (c < AUTO_THRESHOLD && ru?.hint && raw?.distance != null && ru.distance - raw.distance < 2 && ![best, ...alternatives].some((a) => a.card_id === ru.card_id)) {
-        const alt = (await identify(ru.hint, opts)).best;
-        if (alt && alt.card_id === ru.card_id) alternatives = [alt, ...alternatives].slice(0, 4);
+      if (c < AUTO_THRESHOLD && ru && raw?.distance != null && ru.distance - raw.distance < 2 && ![best, ...alternatives].some((a) => a.card_id === ru.card_id)) {
+        const alt = await candidateFor(ru.card_id, c);
+        if (alt) alternatives = [alt, ...alternatives].slice(0, 4);
       }
       // Their text scores are as inflated as the best's; the photo caps them too.
       alternatives = alternatives.map((a) => ({ ...a, score: Math.min(a.score, c) }));
